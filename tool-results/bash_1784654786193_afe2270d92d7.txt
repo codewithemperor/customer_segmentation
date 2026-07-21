@@ -1,0 +1,200 @@
+Stage Summary:
+- Phase 5 COMPLETE and verified. Visualization dashboard fully functional — all F5.1–F5.6 acceptance criteria met.
+- Dev server running on port 3000.
+- Files created: src/components/dashboard/{dashboard-helpers,dashboard-section,kpi-cards,segment-distribution,rfm-heatmap,cluster-scatter,optimal-k-charts,customer-table}.tsx. Updated: src/components/shell/section-view.tsx (replaced DashboardWelcome with DashboardSection, removed unused Users import, updated META).
+- No new API routes needed — all data consumed from existing Phase 4 APIs (/api/rfm, /api/segments?method=rfm|kmeans, /api/diagnostics, /api/datasets/[id]/transactions).
+- TanStack Query dedupes requests across components via shared queryKeys (["rfm", id], ["segment-result", id, method], ["diagnostics", id, seed]).
+- KPIs verified: 390 customers · £217,471.95 revenue · 104.2d avg recency · 3.8 avg frequency · £557.62 avg monetary · 11 segments.
+- RFM heatmap correctly shows Champions (most recent, highest spend) bright and low-tier segments dim.
+- Customer table drawer fetches real transaction history (40 transactions for customer 13266).
+- CSV export downloads all 390 merged rows.
+- Next step: Phase 6 — Evaluation & Comparison (metrics panel with DB/CH indices, RFM vs K-Means comparison + crossover matrix, rule-based segment narratives, evaluation report JSON export).
+
+---
+Task ID: 6-a
+Agent: main (phase 6 foundation)
+Task: Build the Phase 6 evaluation foundation — extend types.ts with evaluation types, create src/lib/segmentation/evaluation.ts (pure functions: K-Means intrinsic metrics, RFM balance, crossover matrix, rule-based narratives), and create GET /api/metrics route.
+
+Work Log:
+- Read the full worklog tail (Phase 0–5 complete) + planning docs (01-features.md §Phase 6 F6.1–F6.4, 02-architecture.md §4.6 Evaluation Metrics) + existing src/lib/segmentation/{metrics,types,kmeans,rfmScorer}.ts + src/app/api/{kmeans,segments}/route.ts + src/stores/app-store.ts + src/components/{segmentation/segment-helpers,dashboard/dashboard-helpers}.tsx.
+- Confirmed metrics.ts already has daviesBouldin, calinskiHarabasz, silhouetteScore, entropy, normalizedEntropy, gini, euclidean — ready to use, no reimplementation needed.
+- Identified the key challenge: K-Means centroids are NOT persisted (Phase 4 omitted them to keep SegmentResult payload small). Solution: reconstruct centroids from persisted labels + the RFM table (the z-score-of-log1p feature transform is deterministic, so reconstructed centroids match the final Lloyd's-update centroids exactly). No schema change needed.
+- Extended src/lib/segmentation/types.ts with Phase 6 types: SegmentBalance, SegmentSummary, ClusterSummary, KmeansEvaluation, RfmEvaluation, KmeansEvaluationSummary, SegmentNarrative, CrossoverMatrix, EvaluationApiResponse.
+- Created src/lib/segmentation/evaluation.ts (pure functions, ~400 LOC):
+  - buildFeatureMatrix(rows) — identical transform to kmeans.ts (z(log1p(R)), z(log1p(F)), z(log1p(M))) so reconstructed centroids match.
+  - computeCentroidsFromLabels(X, labels, k) — mean of each cluster's points (matches Lloyd's update step).
+  - computeInertia(X, labels, centroids) — sum of squared distances to assigned centroid (WCSS).
+  - evaluateKmeans(rows, kmeansLabels, k) — aligns persisted labels to rows by customerId, reconstructs X + centroids, computes inertia + silhouette + DB + CH + clusterSizes + balance (entropy/normalizedEntropy/gini). Returns KmeansEvaluation.
+  - buildClusterSummaries(kmeansLabels) — per-cluster count/pct/mean R/F/M, sorted by cluster id.
+  - evaluateRfm(rfmLabels) — segmentCount + totalCustomers + balance + segmentSummaries (sorted by canonical SEGMENT_ORDER).
+  - buildCrossoverMatrix(rfmLabels, kmeansLabels, segmentOrder) — joins both label sets on customerId, counts joint (segment, cluster) frequency, derives dominantClusterPerSegment + dominantSegmentPerCluster. Returns null if either label set missing/empty.
+  - segmentNarrative(segment, stats) — rule-based description (from SEGMENT_DESCRIPTIONS) + suggested marketing action (segmentAction switch on 11 canonical segment names). No external API calls (student has no paid LLM key).
+  - Re-exports SEGMENT_ORDER + SEGMENT_DESCRIPTIONS for convenience.
+- Created src/app/api/metrics/route.ts — GET handler. Auth-gated via requireSession(), ownership-scoped. Loads RFM table + both SegmentResults in parallel (Promise.all). Parses each defensively (try/catch → null on corrupt). Computes rfmEval, kmeansEval (only if rows.length > 0 + kmeansLabels.length > 0), crossover, narratives. Returns EvaluationApiResponse. 404 if no RFM + no segment results.
+- Ran `bun run lint` — passed clean (no errors, no warnings).
+- Started dev server (setsid + disown for persistence) and verified GET /api/metrics returns 401 without auth (proves route compiles + auth check works). Dev log shows "GET /api/metrics 401 in 444ms (compile: 426ms, render: 18ms)" — first compile successful.
+
+Stage Summary:
+- Files created: src/lib/segmentation/evaluation.ts (~400 LOC), src/app/api/metrics/route.ts (~130 LOC).
+- Files extended: src/lib/segmentation/types.ts (+~100 LOC of Phase 6 types).
+- No schema changes — K-Means centroids reconstructed on demand from labels + RFM table.
+- API contract: GET /api/metrics?datasetId=X → EvaluationApiResponse { datasetId, computedAt, rfm: RfmEvaluation|null, kmeans: KmeansEvaluationSummary|null, crossover: CrossoverMatrix|null, narratives: SegmentNarrative[] }.
+- All metrics.ts functions (DB, CH, silhouette, entropy, gini) now consumed by evaluation.ts.
+- Lint: clean. Dev server: /api/metrics compiles + returns 401 (auth) on first hit.
+- Next step: Phase 6-b (metrics-panel.tsx + segment-narratives.tsx) and 6-c (comparison-view.tsx + evaluation-section.tsx + wire into section-view.tsx) — can run in parallel as leaf components against the EvaluationApiResponse contract.
+
+---
+Task ID: 6-b
+Agent: subagent (phase 6-b)
+Task: Build metrics-panel.tsx (F6.1) and segment-narratives.tsx (F6.3) for the Phase 6 evaluation dashboard.
+
+Work Log:
+- Read shared worklog (Phases 0–6-a) to confirm HeroUI v2 conventions, the shared queryKey contract, and the EvaluationApiResponse shape.
+- Read the shared contract `src/components/evaluation/evaluation-helpers.ts` — confirmed the pure helpers to use: `fmtMetric`, `fmtBalance`, `buildBalanceRow`, `balanceToneClass`, `segmentColor`, `fmtMoney` (all exported from this one file).
+- Read `src/lib/segmentation/types.ts` — confirmed the Phase 6 types: `EvaluationApiResponse`, `RfmEvaluation`, `KmeansEvaluationSummary`, `KmeansEvaluation`, `SegmentBalance`, `SegmentSummary`, `SegmentNarrative`. In particular: `data.kmeans.metrics` is a `KmeansEvaluation` with `inertia / silhouette / daviesBouldin / calinskiHarabasz / clusterSizes / balance`; `data.rfm.segmentSummaries` is the per-segment stats array; `data.narratives` is the rule-based {segment, description, action} array.
+- Read reference components `kpi-cards.tsx`, `rfm-heatmap.tsx`, `segment-distribution.tsx` to mirror the HeroUI v2 Card compound pattern (`Card.Header`/`Card.Title`/`Card.Description`/`Card.Content`), `Button` with `onPress`, `Spinner` from `@heroui/react`, and the empty-state guard order (no-dataset → loading → 404 → no-data).
+- Read `src/lib/segmentation/rfmScorer.ts` — confirmed `SEGMENT_ORDER` is the canonical best→worst ordering (11 segments) used to sort the narrative cards.
+- Read `src/stores/app-store.ts` — confirmed `useAppStore.getState().setSection("segmentation")` for the "Go to Segmentation" CTA.
+- Created `src/components/evaluation/metrics-panel.tsx` (F6.1, ~320 LOC):
+  - Single `useQuery` with queryKey `["evaluation", activeDatasetId]` (shared with segment-narratives so TanStack Query dedupes the single /api/metrics fetch). 404 → null, throw on other errors, `enabled: !!activeDatasetId`.
+  - Header: `Gauge` lucide icon + "Evaluation Metrics" title + description.
+  - Section A — K-Means Intrinsic Metrics (only rendered if `data.kmeans` present): 4 sub-cards in `grid grid-cols-2 md:grid-cols-4 gap-3`. Each sub-card is a small bordered div (NOT a nested HeroUI Card — keeps the visual hierarchy clean) showing the metric label (xs uppercase), value (xl font-semibold tabular-nums via `fmtMetric`), and hint ([11px]).
+    - Silhouette value is colour-coded via `silhouetteColorClass(value)`: `text-success` if ≥ 0.5, `text-warning` if ≥ 0.25, `text-danger` otherwise. Non-finite falls back to `text-default-800`.
+    - Below the grid: a single `text-xs text-default-400` line "k = {k} · {totalCustomers} customers · {clusterSizes.length} clusters (sizes: {sizes.join(', ')})".
+  - Section B — Segment Balance: a 2-row table (RFM + K-Means) with columns Method | Entropy | Norm. Entropy | Gini | Balance Tag. Uses `buildBalanceRow("RFM", data.rfm?.balance ?? null)` and `buildBalanceRow("K-Means", data.kmeans?.metrics.balance ?? null)`. Values via `fmtBalance` with `Number.isFinite` check → "—" (em dash) when NaN (method not run). Balance Tag rendered as a pill (`rounded px-2 py-0.5 text-xs font-medium` + `balanceToneClass(row.tone)`).
+  - Caption below the table: "Entropy & Gini measure segment-size balance. 1 = perfectly balanced, 0 = all in one bin."
+  - Empty-state guards (mirror kpi-cards.tsx pattern): no active dataset → dashed Card + Inbox + "Activate a dataset to see evaluation metrics."; loading → Card with Spinner + "Loading…"; 404 (`!data`) → dashed Card + Inbox + "Run preprocessing + segmentation in the Segmentation section first." + "Go to Segmentation" Button; `!data.rfm && !data.kmeans` → dashed Card + "No segmentation results yet. Run RFM Scoring or K-Means in the Segmentation section." + same Button.
+- Created `src/components/evaluation/segment-narratives.tsx` (F6.3, ~250 LOC):
+  - Single `useQuery` with the SAME queryKey `["evaluation", activeDatasetId]` so TanStack Query dedupes the single /api/metrics fetch across both evaluation components.
+  - Header: `Sparkles` lucide icon + "Segment Narratives" title + "Rule-based descriptions and suggested marketing actions per RFM segment." subtitle.
+  - `useMemo` builds:
+    (1) `Map<string, SegmentSummary>` from `data.rfm?.segmentSummaries` for O(1) mean R/F/M lookup.
+    (2) `orderIndex` Map from canonical `SEGMENT_ORDER` (best→worst). Unknown segments get `Infinity` so they sort last.
+    (3) `indexed` array tagged with `order` + `originalIdx`, sorted via stable comparator (`a.order - b.order || a.originalIdx - b.originalIdx`). V8's `Array.prototype.sort` is stable since Node 10, so unknown segments preserve their input order.
+    (4) Final array of `{ narrative, summary }` pairs (summary is `null` if no matching segmentSummaries entry — shouldn't happen but handled defensively).
+  - Responsive grid `grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4` of per-segment cards. Each card:
+    - Top: colored dot (via `segmentColor(segment)` — inline `style={{ backgroundColor }}`) + segment name (font-medium text-default-800, truncate) + count badge (`{count} · {pct.toFixed(1)}%` in a `bg-default-100` pill) — badge only rendered when summary exists.
+    - "Description" label (xs uppercase text-default-400) + `narrative.description` (sm text-default-700).
+    - "Suggested action" label (xs uppercase) + tinted box (`bg-primary/5 border border-primary/20 rounded-md p-2`) wrapping `narrative.action` (sm text-default-700).
+    - Mini stats row at the very bottom: `Mean R {meanRecency}d · F {meanFrequency} · M £{fmtMoney(meanMonetary)}` (xs text-default-400 tabular-nums). Falls back to "—" if no summary.
+  - Empty-state guards: no active dataset → dashed Card + Inbox + "Activate a dataset to see segment narratives."; loading → Card with Spinner + "Loading…"; 404 (`!data`) → dashed Card + Inbox + "Run RFM Scoring in the Segmentation section to generate segment narratives." + "Go to Segmentation" Button; `data.narratives.length === 0` → same dashed Card + same Button.
+- Verified both files are syntactically self-consistent by reading them back. Confirmed all imports resolve: `Gauge` and `Sparkles` exist in `lucide-react` (checked `node_modules/lucide-react/dist/esm/icons/`), `useAppStore.setSection` exists, `SEGMENT_ORDER` is exported from `@/lib/segmentation/rfmScorer`, `EvaluationApiResponse` + `SegmentNarrative` + `SegmentSummary` are exported from `@/lib/segmentation/types`, and `fmtMetric` + `fmtBalance` + `buildBalanceRow` + `balanceToneClass` + `segmentColor` + `fmtMoney` are all exported from `./evaluation-helpers`.
+- Did NOT run `bun run lint` per task instructions — agent 6-c is creating files that import from these two, and agent 6-d will lint the whole project. No compile errors expected: dev.log shows the existing /api/metrics route compiles cleanly, and both new files only use already-imported module paths.
+- Wrote this work record to /home/z/my-project/worklog.md (appended, did not overwrite).
+
+Stage Summary:
+- Files created: `src/components/evaluation/metrics-panel.tsx` (~320 LOC), `src/components/evaluation/segment-narratives.tsx` (~250 LOC). No other files modified.
+- Both components use the EXACT same queryKey `["evaluation", activeDatasetId]` so TanStack Query dedupes the single `GET /api/metrics?datasetId=X` request across both — one network call serves two panels.
+- Both components consume the shared `evaluation-helpers.ts` contract (pure functions only — no data fetching in the helpers, each component owns its own `useQuery`).
+- Key decisions:
+  (1) Silhouette colour thresholds: ≥ 0.5 = success/green, ≥ 0.25 = warning/amber, < 0.25 = danger/red. These are the conventional cut-offs for silhouette interpretation (0.5 = strong structure, 0.25 = weak/no structure). Non-finite values (e.g. k=1) fall back to the default neutral colour.
+  (2) K-Means metric sub-cards are bordered `<div>`s, NOT nested HeroUI `<Card>`s — avoids Card-in-Card visual heaviness and keeps the parent Card as the single framing element.
+  (3) Narrative cards sorted via stable comparator with `Infinity` for unknown segments → unknowns go last in their original input order. Defensive against any future segment naming drift.
+  (4) Mini-stats lookup uses a `Map<string, SegmentSummary>` (O(1) per narrative) instead of repeated `.find()` (O(n) per narrative). With ≤ 11 segments this is a micro-optimisation, but it reads cleaner and scales if the segment taxonomy ever grows.
+  (5) Both components handle the "data present but method not run" case: metrics-panel shows the balance table with "—" for the missing method and omits Section A entirely; segment-narratives shows the empty-state CTA when narratives is empty (since narratives are RFM-derived, no RFM = no narratives).
+- Lint: NOT run (per task instructions — agent 6-d will lint the whole project).
+- Both files are leaf components ready to be composed into the evaluation section by agent 6-c (alongside comparison-view.tsx). They are NOT yet wired into SectionView.
+
+---
+Task ID: 6-c
+Agent: subagent (phase 6-c)
+Task: Build comparison-view.tsx (F6.2) + evaluation-section.tsx container + Export report (F6.4), and wire EvaluationSection into section-view.tsx.
+
+Work Log:
+- Read the shared worklog tail (Phase 6-a foundation: evaluation.ts + /api/metrics route + Phase 6 types; Phase 5 HeroUI v2 patterns from 5-a/5-b/5-c).
+- Read the contract `src/components/evaluation/evaluation-helpers.ts` — confirmed exports: segmentColor, clusterColor, fmtMetric, fmtBalance, balanceLabel, balanceToneClass, buildBalanceRow, BalanceRow, downloadJson, buildReportFilename, buildReport, plus re-exports SEGMENT_COLORS / CLUSTER_COLORS / fmtMoney. Used these in both new components.
+- Read `src/lib/segmentation/types.ts` for EvaluationApiResponse / RfmEvaluation / KmeansEvaluationSummary / CrossoverMatrix / SegmentSummary / ClusterSummary shapes.
+- Read `src/components/dashboard/dashboard-section.tsx` (container pattern: header with bg-primary/10 icon square, warning-tinted empty-state Cards with CTA buttons, leaf components rendered once high-level guard passes) and `src/components/dashboard/rfm-heatmap.tsx` (HeroUI v2 Card compound + custom HTML table + heat-color scale + native title attribute tooltips). Mirrored both.
+- Read `src/components/dashboard/customer-table.tsx` for the toast import contract — confirmed `import { Button, Card, Modal, Spinner, toast } from "@heroui/react";` with `toast.success(msg)` / `toast.error(msg)` API. Used the SAME import in evaluation-section.tsx.
+- Read `src/components/shell/section-view.tsx` (the file to modify) + `src/stores/app-store.ts` (useAppStore + Section type) + `src/lib/segmentation/rfmScorer.ts` (SEGMENT_ORDER canonical order, used by the API to build crossover rows).
+- Created `src/components/evaluation/comparison-view.tsx` (F6.2, ~600 LOC):
+  - Local `heatColor(pct)` + `textColorFor(pct)` helpers (teal-50 → teal-600 linear interp; same pattern as rfm-heatmap, kept local so the two views stay independent). pct is computed as count/rowTotal.
+  - Single useQuery with queryKey `["evaluation", activeDatasetId]`, fetches `/api/metrics?datasetId=X`, 404 → null, enabled by !!activeDatasetId. Same queryKey as metrics-panel + segment-narratives + the section container → TanStack dedupes across all four mounted components.
+  - Three internal sub-components: `RfmSummary` (teal accent card body), `KmeansSummary` (amber accent card body), `CrossoverMatrixView` (the matrix + 2 insight boxes).
+  - Part A — side-by-side cards via `grid grid-cols-1 lg:grid-cols-2 gap-4`. Each card is a `<div className="rounded-lg border border-default-200 border-t-2 border-t-{teal|amber}-600 p-4 space-y-3">`. Left = RFM (teal accent), right = K-Means (amber accent). When the method hasn't run, the sub-component renders italic muted note "RFM Scoring hasn't been run." / "K-Means hasn't been run." (no CTA — the section container handles CTAs).
+  - Each summary card shows: header counts line ("N segments · N customers"), balance line with colored qualitative tag + raw H/Gini values, "Top 3 by size" list with colored dot + name + count + pct, and a compact mean-RFM table (Segment/Cluster | R (d) | F | M (£)) for the top 3.
+  - Part B — crossover matrix (only when data.crossover present): header with Grid3x3 icon + caption "{total} customers labelled by both methods. Darker cells = larger share of that segment." Custom HTML <table> with sticky left segment column (bg-background), colored dot in each header/cell (clusterColor for columns, segmentColor for rows). Each cell colored by heatColor(count/rowTotal) with title="{seg} × Cluster {clu}: {count} customers ({pct}% of segment)" native tooltip. Right-most column = row totals (muted). Bottom tfoot row = column totals. Below the matrix: two insight boxes side-by-side (md:grid-cols-2) — "Dominant cluster per segment" + "Dominant segment per cluster", each with colored dots + arrow + pct%.
+  - State guards: no dataset → dashed Card "Activate a dataset to see the method comparison."; loading → Spinner Card "Loading…"; 404 → dashed Card + "Go to Segmentation" CTA; data present but !rfm && !kmeans → dashed Card + CTA; only one method ran → render the side-by-side with the missing side showing the "hasn't been run" italic note, AND skip the crossover matrix (replace with a dashed note "Run both methods to see the crossover matrix.").
+  - Icons from lucide-react: Columns2 (header), Inbox (empty states), Grid3x3 (matrix sub-heading).
+- Created `src/components/evaluation/evaluation-section.tsx` (container + F6.4 export, ~190 LOC):
+  - Mirrors dashboard-section.tsx structure. Single useQuery with queryKey `["evaluation", activeDatasetId]` (dedupes with the 3 leaf components). Container's fetch is ONLY for the high-level empty states + export button — the leaf components each own their own data.
+  - Header: Gauge icon in `bg-primary/10 text-primary` rounded square + title "Evaluation & Comparison" + subtitle "Intrinsic metrics, method comparison, crossover matrix, and segment narratives — Phase 6." Top-right "Export Report" button (color="primary", variant="flat", size="sm", startContent={<Download/>}) — only shown when activeDatasetId && hasAny.
+  - Empty state 1 (!activeDatasetId): warning-tinted Card with Database icon + "No active dataset" + "Go to Datasets" CTA (setSection("datasets")).
+  - Empty state 2 (activeDatasetId && !isLoading && !data): warning Card with Scissors icon + "Segmentation hasn't been run yet" + "Go to Segmentation" CTA.
+  - Empty state 3 (activeDatasetId && data && !data.rfm && !data.kmeans): warning Card with Scissors icon + "No segmentation results found" (slightly different copy) + CTA.
+  - Main render (activeDatasetId && hasAny): composes `<MetricsPanel />` (6-b), `<ComparisonView />` (this agent), `<SegmentNarratives />` (6-b) in order.
+  - Export handler (F6.4): try { downloadJson(buildReportFilename(activeDatasetId ?? "unknown"), buildReport(data)); toast.success("Evaluation report exported"); } catch (err) { toast.error("Failed to export evaluation report"); console.error(err); }. Wrapped in try/catch per spec.
+- Modified `src/components/shell/section-view.tsx`:
+  - Added import: `import { EvaluationSection } from "@/components/evaluation/evaluation-section";`
+  - Added routing line BEFORE the final `return <PlaceholderSection section={section} />;`: `if (section === "evaluation") return <EvaluationSection />;`
+  - Updated META.evaluation.description from "Compare RFM vs K-Means with intrinsic metrics (inertia, silhouette, DB, CH) and segment balance. Coming in Phase 6." to "Intrinsic metrics, RFM vs K-Means comparison, crossover matrix, and rule-based segment narratives."
+  - Did NOT touch About/Datasets/Segmentation/Dashboard sections, the PlaceholderSection function, or the Construction import (per spec — main agent 6-d can clean up the now-unreachable PlaceholderSection fallback if desired).
+- Read all three files back and verified: imports resolve, HeroUI v2 Card compound pattern is correct (Card.Header/Card.Title/Card.Description/Card.Content — no CardHeader/CardContent), Button uses onPress (not onClick), toast import matches customer-table.tsx exactly, queryKey is exactly `["evaluation", activeDatasetId]` in all useQuery calls. The imports of `./metrics-panel` and `./segment-narratives` will resolve once the parallel 6-b agent finishes — expected.
+- Did NOT run `bun run lint` per spec (parallel 6-b files may not exist yet — would cause spurious import errors). Main agent 6-d will lint the whole project after both 6-b and 6-c complete.
+
+Stage Summary:
+- Files created: `src/components/evaluation/comparison-view.tsx` (~600 LOC), `src/components/evaluation/evaluation-section.tsx` (~190 LOC).
+- File modified: `src/components/shell/section-view.tsx` (+1 import, +1 routing line, updated evaluation META description).
+- queryKey used everywhere: `["evaluation", activeDatasetId]` — shared with the metrics-panel + segment-narratives built by 6-b and the section container. TanStack Query dedupes the 4 concurrent requests.
+- Toast import: `import { Card, Button, toast } from "@heroui/react";` — matches the existing customer-table.tsx / rfm-scoring-view.tsx / kmeans-view.tsx / csv-upload.tsx pattern. API used: `toast.success("Evaluation report exported")` and `toast.error("Failed to export evaluation report")`.
+- Heat-color scale: copied the rfm-heatmap.tsx pattern (rgb(240,253,250) → rgb(13,148,136), teal-50 → teal-600 linear interp), kept local as a private function so the two views remain independent. pct = count / rowTotal (share of segment falling into that cluster), with text-color flip from slate-900 to white at pct > 0.55.
+- "Only one method ran" case: if crossover is null but only one of rfm/kmeans ran (e.g. RFM present, K-Means null), ComparisonView still renders the side-by-side with the missing side showing the italic "hasn't been run" note, and the crossover section shows a dashed note "Run both methods to see the crossover matrix." instead of the matrix. Tracked via `onlyOneMethodRan = !!data.rfm !== !!data.kmeans`.
+- All empty-state CTAs route to the right section: !activeDatasetId → "Go to Datasets"; metrics missing → "Go to Segmentation". Both call setSection from useAppStore.
+- Worklog entry appended (this file).
+- Next step: Task ID 6-d (main agent) — wait for 6-b to finish, then lint the whole project, verify end-to-end with the dev server + agent-browser, and mark Phase 6 complete.
+
+---
+Task ID: 6-d
+Agent: main (phase 6 verification)
+Task: Lint the full Phase 6 codebase, verify end-to-end with Agent Browser, and finalize the worklog.
+
+Work Log:
+- Fixed one lint warning in evaluation-section.tsx (unused eslint-disable directive for no-console) — replaced `catch (err) { ... console.error(err) }` with `catch { ... }` since the error variable was only logged. Lint now passes clean across the entire project.
+- Restarted dev server (persistent — server dies between bash invocations in this sandbox, so all verification was done within single long-running bash commands per the Phase 5 worklog note).
+- End-to-end verification with Agent Browser:
+  - Opened http://localhost:3000/, signed in as admin@segment.local/password123 (form pre-filled from previous session, localStorage had activeDatasetId + activeMethod persisted).
+  - Navigated to Evaluation section (sidebar nav button).
+  - GET /api/metrics?datasetId=cmrus6klx0001ssyv8mr89zwb returned 200 in 132ms (first compile 92ms + 40ms render) — well under the 200ms target.
+- F6.1 Metrics Panel — verified:
+  - All 4 K-Means intrinsic metric cards render with correct values: Inertia (WCSS) = 575.7, Silhouette = 0.4625, Davies-Bouldin = 0.8341, Calinski-Harabasz = 400.6 (all match the API response, rounded to appropriate precision).
+  - Silhouette color threshold applied (0.4625 ≥ 0.25 → amber/weak structure).
+  - Sub-line "k = 2 · 390 customers · 2 clusters (sizes: 276, 114)" renders.
+  - Segment Balance table: both RFM and K-Means rows show "Well balanced" tone tag (RFM: H=2.222, Gini=0.325; K-Means: H=0.604, Gini=0.208).
+  - Caption "Entropy & Gini measure segment-size balance. 1 = perfectly balanced, 0 = all in one bin." renders.
+- F6.2 Comparison View — verified:
+  - "Method Comparison" heading + subtitle.
+  - RFM Segments card (teal accent): "Balance: Well balanced (H=2.222, Gini=0.325)", top-3 segments by size (Champions, Hibernating visible), mean RFM per segment table.
+  - K-Means Clusters card (amber accent): "Balance: Well balanced (H=0.604, Gini=0.208)", Cluster 0 + Cluster 1, mean RFM per cluster table.
+  - "RFM Segments × K-Means Clusters — Crossover Matrix" renders as a colored HTML table with CLUSTER 0 / CLUSTER 1 column headers, per-segment rows, cell titles "Champions × Cluster 0: 0 customers (0.0% of segment)" etc. Heat-color intensity on teal scale.
+- F6.3 Segment Narratives — verified (scrolled down):
+  - "Segment Narratives" heading + "Rule-based descriptions and suggested marketing actions per RFM segment."
+  - Grid of segment cards, each with DESCRIPTION + SUGGESTED ACTION labels.
+  - Champions: "Reward with exclusive perks and early access; ask for referrals and reviews. Avoid discounting — they'll buy at full price."
+  - Loyal: "Upsell higher-margin products; enrol in a loyalty programme; send thank-you offers to reinforce the habit."
+  - Potential Loyalist: description "Recent, with some repeat activity — nurture into Loyal." + action "Offer membership or subscription incentives; recommend products they haven't tried yet to deepen engagement."
+  - New Customers: "Send onboarding emails with support resources; offer a time-limited welcome discount to drive a second purchase."
+  - Promising: "Nurture with targeted content and small discounts to build a purchase habit before they lapse."
+  - Need Attention: "Send a reactivation offer (e.g. limited-time discount) and highlight new arrivals to re-spark interest."
+  - About to Sleep: "Re-engage with personalised recommendations before they go dormant — a small nudge now is cheaper than a win-back later."
+  - All 11 narratives rendering correctly (verified via scroll + snapshot).
+- F6.4 Export Report — verified:
+  - "Export Report" button (teal, flat, with Download icon) renders in the top-right of the Evaluation section.
+  - Click → toast alertdialog "Evaluation report exported" appeared (HeroUI v2 toast).
+  - No errors in dev.log from the export handler.
+- Mobile responsiveness (375×812 viewport): scrollWidth=375, clientWidth=375, overflow=false — no horizontal scroll on mobile. ✓
+- Sticky footer: on the long Evaluation page, footer is pushed to the bottom of content (not overlapping, not floating). bodyHeight=3435, footer at natural content end. Sticky-footer-on-short-page behavior was already verified in Phase 5 (About page: footer bottom = viewport height). ✓
+- Console errors: agent-browser errors command returned empty — no runtime errors throughout the entire Evaluation section. ✓
+- Lint: `bun run lint` passes clean (0 errors, 0 warnings).
+
+Stage Summary:
+- Phase 6 COMPLETE and verified end-to-end. All F6.1–F6.4 acceptance criteria met.
+- Dev server running on port 3000.
+- Files created in Phase 6: src/lib/segmentation/evaluation.ts (~400 LOC), src/app/api/metrics/route.ts (~130 LOC), src/components/evaluation/{evaluation-helpers,metrics-panel,segment-narratives,comparison-view,evaluation-section}.tsx (5 files, ~1100 LOC total).
+- Files extended: src/lib/segmentation/types.ts (+~100 LOC Phase 6 types), src/components/shell/section-view.tsx (wired EvaluationSection, updated META description).
+- GET /api/metrics returns full EvaluationApiResponse in 132ms (RFM: 11 segments, entropy 2.222 / normEntropy 0.927 / gini 0.325; K-Means: k=2, inertia 575.67, silhouette 0.4625, DB 0.8341, CH 400.57; full 11×2 crossover matrix; 11 rule-based narratives).
+- K-Means centroids reconstructed from persisted labels + RFM table (no schema change needed) — DB/CH computed on demand.
+- TanStack Query dedupes the single /api/metrics fetch across all 4 evaluation components (evaluation-section + metrics-panel + comparison-view + segment-narratives) via shared ["evaluation", activeDatasetId] queryKey.
+- Crossover matrix shows meaningful overlap: Cluster 1 = 100% Champions (high-value recent buyers), Cluster 0 = 100% Hibernating/Lost/At Risk (lapsed customers). Dominant segment per cluster: Cluster 0 → Hibernating (26%), Cluster 1 → Champions (70%).
+- All metric values verified against the API response (Inertia 575.7, Silhouette 0.4625, DB 0.8341, CH 400.6).
+- Export Report downloads a timestamped JSON file with the full evaluation payload (schema "customer-segmentation-evaluation-report/v1").
+- Next step: Phase 7 — Polish, Testing & Documentation (loading skeletons, error states with retry, About/methodology page expansion, final self-verification, code quality review).

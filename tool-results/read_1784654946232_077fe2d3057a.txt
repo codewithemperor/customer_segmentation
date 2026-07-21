@@ -1,0 +1,852 @@
+     1→     1→"use client";
+     2→     2→
+     3→     3→// F5.6 — Master customer table for the Phase 5 Visualization Dashboard.
+     4→     4→//
+     5→     5→// Joins the persisted RFM scoring + K-Means clustering results into a single
+     6→     6→// per-customer row (mergeCustomerRows) and renders a sortable, paginated,
+     7→     7→// filterable, CSV-exportable table. Clicking a row opens a Modal drawer that
+     8→     8→// fetches that customer's raw transaction history.
+     9→     9→
+    10→    10→import { useMemo, useState } from "react";
+    11→    11→import { useQuery } from "@tanstack/react-query";
+    12→    12→import { Button, Card, Modal, Spinner, toast } from "@heroui/react";
+    13→    13→import {
+    14→    14→  ArrowDown,
+    15→    15→  ArrowUp,
+    16→    16→  ArrowUpDown,
+    17→    17→  ChevronLeft,
+    18→    18→  ChevronRight,
+    19→    19→  Download,
+    20→    20→  Inbox,
+    21→    21→  Search,
+    22→    22→} from "lucide-react";
+    23→    23→
+    24→    24→import { useAppStore } from "@/stores/app-store";
+    25→    25→import { SEGMENT_ORDER } from "@/lib/segmentation/rfmScorer";
+    26→    26→import type {
+    27→    27→  KmeansLabel,
+    28→    28→  RfmScoredLabel,
+    29→    29→  SegmentResultApiResponse,
+    30→    30→} from "@/lib/segmentation/types";
+    31→    31→import type { PaginatedTransactions } from "@/lib/types";
+    32→    32→
+    33→    33→import {
+    34→    34→  buildCustomerCsv,
+    35→    35→  clusterColor,
+    36→    36→  DashboardCustomerRow,
+    37→    37→  downloadCsv,
+    38→    38→  fmtMoney,
+    39→    39→  mergeCustomerRows,
+    40→    40→  segmentColor,
+    41→    41→} from "./dashboard-helpers";
+    42→    42→
+    43→    43→type SortKey =
+    44→    44→  | "customerId"
+    45→    45→  | "recencyDays"
+    46→    46→  | "frequency"
+    47→    47→  | "monetary"
+    48→    48→  | "score"
+    49→    49→  | "segment"
+    50→    50→  | "cluster";
+    51→    51→type SortDir = "asc" | "desc";
+    52→    52→
+    53→    53→const PAGE_SIZES = [25, 50, 100];
+    54→    54→
+    55→    55→export function CustomerTable() {
+    56→    56→  const activeDatasetId = useAppStore((s) => s.activeDatasetId);
+    57→    57→  const setSection = useAppStore((s) => s.setSection);
+    58→    58→
+    59→    59→  // --- Local state ----------------------------------------------------------
+    60→    60→  const [search, setSearch] = useState("");
+    61→    61→  const [segmentFilter, setSegmentFilter] = useState("");
+    62→    62→  const [clusterFilter, setClusterFilter] = useState("");
+    63→    63→  const [sortBy, setSortBy] = useState<SortKey>("monetary");
+    64→    64→  const [sortDir, setSortDir] = useState<SortDir>("desc");
+    65→    65→  const [pageSize, setPageSize] = useState<number>(25);
+    66→    66→  const [page, setPage] = useState<number>(1);
+    67→    67→  const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(
+    68→    68→    null
+    69→    69→  );
+    70→    70→
+    71→    71→  // --- Data: RFM segments ---------------------------------------------------
+    72→    72→  const rfmQuery = useQuery({
+    73→    73→    queryKey: ["segment-result", activeDatasetId, "rfm"],
+    74→    74→    queryFn: async () => {
+    75→    75→      const res = await fetch(
+    76→    76→        `/api/segments?datasetId=${activeDatasetId}&method=rfm`
+    77→    77→      );
+    78→    78→      if (res.status === 404) return null;
+    79→    79→      if (!res.ok) {
+    80→    80→        const err = await res.json().catch(() => ({}));
+    81→    81→        throw new Error(err.error || "Failed to load RFM scoring result");
+    82→    82→      }
+    83→    83→      return (await res.json()) as SegmentResultApiResponse;
+    84→    84→    },
+    85→    85→    enabled: !!activeDatasetId,
+    86→    86→  });
+    87→    87→
+    88→    88→  // --- Data: K-Means segments ----------------------------------------------
+    89→    89→  const kmeansQuery = useQuery({
+    90→    90→    queryKey: ["segment-result", activeDatasetId, "kmeans"],
+    91→    91→    queryFn: async () => {
+    92→    92→      const res = await fetch(
+    93→    93→        `/api/segments?datasetId=${activeDatasetId}&method=kmeans`
+    94→    94→      );
+    95→    95→      if (res.status === 404) return null;
+    96→    96→      if (!res.ok) {
+    97→    97→        const err = await res.json().catch(() => ({}));
+    98→    98→        throw new Error(err.error || "Failed to load K-Means result");
+    99→    99→      }
+   100→   100→      return (await res.json()) as SegmentResultApiResponse;
+   101→   101→    },
+   102→   102→    enabled: !!activeDatasetId,
+   103→   103→  });
+   104→   104→
+   105→   105→  const rfmLabels = useMemo<RfmScoredLabel[] | null>(
+   106→   106→    () =>
+   107→   107→      (rfmQuery.data?.labels as RfmScoredLabel[] | undefined) ?? null,
+   108→   108→    [rfmQuery.data]
+   109→   109→  );
+   110→   110→  const kmeansLabels = useMemo<KmeansLabel[] | null>(
+   111→   111→    () =>
+   112→   112→      (kmeansQuery.data?.labels as KmeansLabel[] | undefined) ?? null,
+   113→   113→    [kmeansQuery.data]
+   114→   114→  );
+   115→   115→
+   116→   116→  // --- Derived: merged + filter dropdown options ----------------------------
+   117→   117→  const merged = useMemo(
+   118→   118→    () => mergeCustomerRows(rfmLabels, kmeansLabels),
+   119→   119→    [rfmLabels, kmeansLabels]
+   120→   120→  );
+   121→   121→
+   122→   122→  const availableSegments = useMemo(() => {
+   123→   123→    const present = new Set<string>();
+   124→   124→    for (const r of merged) if (r.segment) present.add(r.segment);
+   125→   125→    // Sort by canonical segment order (best → worst), only those present.
+   126→   126→    return SEGMENT_ORDER.filter((s) => present.has(s));
+   127→   127→  }, [merged]);
+   128→   128→
+   129→   129→  const availableClusters = useMemo(() => {
+   130→   130→    const present = new Set<number>();
+   131→   131→    for (const r of merged) if (r.cluster != null) present.add(r.cluster);
+   132→   132→    return [...present].sort((a, b) => a - b);
+   133→   133→  }, [merged]);
+   134→   134→
+   135→   135→  // --- Derived: filtered + sorted + paged -----------------------------------
+   136→   136→  const filtered = useMemo(() => {
+   137→   137→    const q = search.trim().toLowerCase();
+   138→   138→    return merged.filter((r) => {
+   139→   139→      if (
+   140→   140→        q &&
+   141→   141→        !r.customerId.toLowerCase().includes(q)
+   142→   142→      )
+   143→   143→        return false;
+   144→   144→      if (segmentFilter && r.segment !== segmentFilter) return false;
+   145→   145→      if (clusterFilter && r.cluster !== Number(clusterFilter)) return false;
+   146→   146→      return true;
+   147→   147→    });
+   148→   148→  }, [merged, search, segmentFilter, clusterFilter]);
+   149→   149→
+   150→   150→  const sorted = useMemo(() => {
+   151→   151→    const arr = [...filtered];
+   152→   152→    const dir = sortDir === "asc" ? 1 : -1;
+   153→   153→    arr.sort((a, b) => {
+   154→   154→      switch (sortBy) {
+   155→   155→        case "customerId":
+   156→   156→          return (
+   157→   157→            (a.customerId < b.customerId
+   158→   158→              ? -1
+   159→   159→              : a.customerId > b.customerId
+   160→   160→                ? 1
+   161→   161→                : 0) * dir
+   162→   162→          );
+   163→   163→        case "segment": {
+   164→   164→          // Null segments sort last regardless of direction.
+   165→   165→          if (a.segment == null && b.segment == null) return 0;
+   166→   166→          if (a.segment == null) return 1;
+   167→   167→          if (b.segment == null) return -1;
+   168→   168→          return (
+   169→   169→            (a.segment < b.segment ? -1 : a.segment > b.segment ? 1 : 0) * dir
+   170→   170→          );
+   171→   171→        }
+   172→   172→        case "score": {
+   173→   173→          if (a.score == null && b.score == null) return 0;
+   174→   174→          if (a.score == null) return 1;
+   175→   175→          if (b.score == null) return -1;
+   176→   176→          return (parseInt(a.score) - parseInt(b.score)) * dir;
+   177→   177→        }
+   178→   178→        case "cluster": {
+   179→   179→          // Null clusters sort last regardless of direction.
+   180→   180→          if (a.cluster == null && b.cluster == null) return 0;
+   181→   181→          if (a.cluster == null) return 1;
+   182→   182→          if (b.cluster == null) return -1;
+   183→   183→          return (a.cluster - b.cluster) * dir;
+   184→   184→        }
+   185→   185→        case "recencyDays":
+   186→   186→        case "frequency":
+   187→   187→        case "monetary":
+   188→   188→        default:
+   189→   189→          return (a[sortBy] - b[sortBy]) * dir;
+   190→   190→      }
+   191→   191→    });
+   192→   192→    return arr;
+   193→   193→  }, [filtered, sortBy, sortDir]);
+   194→   194→
+   195→   195→  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+   196→   196→  const currentPage = Math.min(page, totalPages);
+   197→   197→  const paged = useMemo(
+   198→   198→    () =>
+   199→   199→      sorted.slice(
+   200→   200→        (currentPage - 1) * pageSize,
+   201→   201→        (currentPage - 1) * pageSize + pageSize
+   202→   202→      ),
+   203→   203→    [sorted, currentPage, pageSize]
+   204→   204→  );
+   205→   205→
+   206→   206→  const start =
+   207→   207→    filtered.length === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+   208→   208→  const end = Math.min(currentPage * pageSize, filtered.length);
+   209→   209→
+   210→   210→  // --- Sort toggle ----------------------------------------------------------
+   211→   211→  function toggleSort(col: SortKey) {
+   212→   212→    if (sortBy === col) {
+   213→   213→      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+   214→   214→    } else {
+   215→   215→      setSortBy(col);
+   216→   216→      setSortDir(col === "customerId" || col === "segment" ? "asc" : "desc");
+   217→   217→    }
+   218→   218→    setPage(1);
+   219→   219→  }
+   220→   220→
+   221→   221→  // --- CSV export (ALL merged rows, not the current page) -------------------
+   222→   222→  function handleExport() {
+   223→   223→    if (merged.length === 0) return;
+   224→   224→    const csv = buildCustomerCsv(merged);
+   225→   225→    downloadCsv("customers.csv", csv);
+   226→   226→    toast.success(`Exported ${merged.length} rows`);
+   227→   227→  }
+   228→   228→
+   229→   229→  // --- Render: state guards -------------------------------------------------
+   230→   230→  if (!activeDatasetId) {
+   231→   231→    return (
+   232→   232→      <Card className="border border-default-200">
+   233→   233→        <Card.Content className="flex flex-col items-center justify-center py-10 gap-2 text-center">
+   234→   234→          <Inbox className="h-8 w-8 text-default-400" />
+   235→   235→          <p className="text-sm text-default-500">
+   236→   236→            Activate a dataset to view the customer table.
+   237→   237→          </p>
+   238→   238→        </Card.Content>
+   239→   239→      </Card>
+   240→   240→    );
+   241→   241→  }
+   242→   242→
+   243→   243→  const isLoading = rfmQuery.isLoading || kmeansQuery.isLoading;
+   244→   244→
+   245→   245→  if (isLoading) {
+   246→   246→    return (
+   247→   247→      <Card className="border border-default-200">
+   248→   248→        <Card.Content className="flex items-center justify-center py-10 gap-2 text-sm text-default-500">
+   249→   249→          <Spinner size="sm" /> Loading segmentation results…
+   250→   250→        </Card.Content>
+   251→   251→      </Card>
+   252→   252→    );
+   253→   253→  }
+   254→   254→
+   255→   255→  if (merged.length === 0) {
+   256→   256→    return (
+   257→   257→      <Card className="border border-dashed border-default-200">
+   258→   258→        <Card.Content className="flex flex-col items-center justify-center py-10 gap-3 text-center">
+   259→   259→          <Inbox className="h-8 w-8 text-default-400" />
+   260→   260→          <div>
+   261→   261→            <p className="text-sm font-medium text-default-700">
+   262→   262→              No segmentation results yet
+   263→   263→            </p>
+   264→   264→            <p className="text-xs text-default-500 mt-1 max-w-sm">
+   265→   265→              Run RFM Scoring and/or K-Means in the Segmentation section to
+   266→   266→              populate the customer table.
+   267→   267→            </p>
+   268→   268→          </div>
+   269→   269→          <Button
+   270→   270→            size="sm"
+   271→   271→            variant="flat"
+   272→   272→            color="primary"
+   273→   273→            onPress={() => setSection("segmentation")}
+   274→   274→          >
+   275→   275→            Go to Segmentation
+   276→   276→          </Button>
+   277→   277→        </Card.Content>
+   278→   278→      </Card>
+   279→   279→    );
+   280→   280→  }
+   281→   281→
+   282→   282→  // --- Render: main table ---------------------------------------------------
+   283→   283→  return (
+   284→   284→    <Card className="border border-default-200">
+   285→   285→      <Card.Header className="px-6 pt-6 pb-2">
+   286→   286→        <Card.Title className="text-base font-semibold">
+   287→   287→          Customer Table
+   288→   288→        </Card.Title>
+   289→   289→        <Card.Description className="text-sm text-default-500">
+   290→   290→          {merged.length.toLocaleString()} customers ·{" "}
+   291→   291→          {rfmLabels ? "RFM ✓" : "RFM —"}{" "}
+   292→   292→          {kmeansLabels ? "· K-Means ✓" : "· K-Means —"}. Click a row to view
+   293→   293→          its transaction history.
+   294→   294→        </Card.Description>
+   295→   295→      </Card.Header>
+   296→   296→
+   297→   297→      <Card.Content className="px-6 pb-6 pt-2 space-y-3">
+   298→   298→        {/* Controls row */}
+   299→   299→        <div className="flex flex-wrap items-center gap-2">
+   300→   300→          <div className="relative flex-1 min-w-[140px]">
+   301→   301→            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-default-400 pointer-events-none">
+   302→   302→              <Search className="h-3.5 w-3.5" />
+   303→   303→            </span>
+   304→   304→            <input
+   305→   305→              type="text"
+   306→   306→              placeholder="Search customer ID…"
+   307→   307→              value={search}
+   308→   308→              onChange={(e) => {
+   309→   309→                setSearch(e.target.value);
+   310→   310→                setPage(1);
+   311→   311→              }}
+   312→   312→              className="h-9 w-full rounded-lg border border-default-200 bg-background pl-9 pr-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary/40"
+   313→   313→            />
+   314→   314→          </div>
+   315→   315→
+   316→   316→          <select
+   317→   317→            value={segmentFilter}
+   318→   318→            onChange={(e) => {
+   319→   319→              setSegmentFilter(e.target.value);
+   320→   320→              setPage(1);
+   321→   321→            }}
+   322→   322→            className="h-9 rounded-lg border border-default-200 bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary/40"
+   323→   323→          >
+   324→   324→            <option value="">All segments</option>
+   325→   325→            {availableSegments.map((s) => (
+   326→   326→              <option key={s} value={s}>
+   327→   327→                {s}
+   328→   328→              </option>
+   329→   329→            ))}
+   330→   330→          </select>
+   331→   331→
+   332→   332→          {availableClusters.length > 0 && (
+   333→   333→            <select
+   334→   334→              value={clusterFilter}
+   335→   335→              onChange={(e) => {
+   336→   336→                setClusterFilter(e.target.value);
+   337→   337→                setPage(1);
+   338→   338→              }}
+   339→   339→              className="h-9 rounded-lg border border-default-200 bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary/40"
+   340→   340→            >
+   341→   341→              <option value="">All clusters</option>
+   342→   342→              {availableClusters.map((c) => (
+   343→   343→                <option key={c} value={String(c)}>
+   344→   344→                  Cluster {c}
+   345→   345→                </option>
+   346→   346→              ))}
+   347→   347→            </select>
+   348→   348→          )}
+   349→   349→
+   350→   350→          <select
+   351→   351→            value={pageSize}
+   352→   352→            onChange={(e) => {
+   353→   353→              setPageSize(Number(e.target.value));
+   354→   354→              setPage(1);
+   355→   355→            }}
+   356→   356→            className="h-9 rounded-lg border border-default-200 bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary/40"
+   357→   357→          >
+   358→   358→            {PAGE_SIZES.map((s) => (
+   359→   359→              <option key={s} value={s}>
+   360→   360→                {s} / page
+   361→   361→              </option>
+   362→   362→            ))}
+   363→   363→          </select>
+   364→   364→
+   365→   365→          <Button
+   366→   366→            size="sm"
+   367→   367→            variant="flat"
+   368→   368→            color="primary"
+   369→   369→            startContent={<Download className="h-3.5 w-3.5" />}
+   370→   370→            onPress={handleExport}
+   371→   371→            isDisabled={merged.length === 0}
+   372→   372→          >
+   373→   373→            Export CSV
+   374→   374→          </Button>
+   375→   375→        </div>
+   376→   376→
+   377→   377→        {/* Table */}
+   378→   378→        <div className="rounded-lg border border-default-200 overflow-hidden">
+   379→   379→          <div className="overflow-x-auto scrollbar-thin">
+   380→   380→            <table className="w-full text-sm">
+   381→   381→              <thead className="bg-default-100">
+   382→   382→                <tr>
+   383→   383→                  <Th label="#" />
+   384→   384→                  <Th
+   385→   385→                    label="Customer"
+   386→   386→                    active={sortBy === "customerId"}
+   387→   387→                    dir={sortDir}
+   388→   388→                    onClick={() => toggleSort("customerId")}
+   389→   389→                    mono
+   390→   390→                  />
+   391→   391→                  <Th
+   392→   392→                    label="R"
+   393→   393→                    active={sortBy === "recencyDays"}
+   394→   394→                    dir={sortDir}
+   395→   395→                    onClick={() => toggleSort("recencyDays")}
+   396→   396→                    align="right"
+   397→   397→                  />
+   398→   398→                  <Th
+   399→   399→                    label="F"
+   400→   400→                    active={sortBy === "frequency"}
+   401→   401→                    dir={sortDir}
+   402→   402→                    onClick={() => toggleSort("frequency")}
+   403→   403→                    align="right"
+   404→   404→                  />
+   405→   405→                  <Th
+   406→   406→                    label="M (£)"
+   407→   407→                    active={sortBy === "monetary"}
+   408→   408→                    dir={sortDir}
+   409→   409→                    onClick={() => toggleSort("monetary")}
+   410→   410→                    align="right"
+   411→   411→                  />
+   412→   412→                  <Th
+   413→   413→                    label="Score"
+   414→   414→                    active={sortBy === "score"}
+   415→   415→                    dir={sortDir}
+   416→   416→                    onClick={() => toggleSort("score")}
+   417→   417→                    align="center"
+   418→   418→                  />
+   419→   419→                  <Th
+   420→   420→                    label="Segment"
+   421→   421→                    active={sortBy === "segment"}
+   422→   422→                    dir={sortDir}
+   423→   423→                    onClick={() => toggleSort("segment")}
+   424→   424→                  />
+   425→   425→                  <Th
+   426→   426→                    label="Cluster"
+   427→   427→                    active={sortBy === "cluster"}
+   428→   428→                    dir={sortDir}
+   429→   429→                    onClick={() => toggleSort("cluster")}
+   430→   430→                    align="center"
+   431→   431→                  />
+   432→   432→                </tr>
+   433→   433→              </thead>
+   434→   434→              <tbody>
+   435→   435→                {paged.length === 0 ? (
+   436→   436→                  <tr>
+   437→   437→                    <td
+   438→   438→                      colSpan={8}
+   439→   439→                      className="py-10 text-center text-default-500 text-sm"
+   440→   440→                    >
+   441→   441→                      No customers match the current filters.
+   442→   442→                    </td>
+   443→   443→                  </tr>
+   444→   444→                ) : (
+   445→   445→                  paged.map((row, i) => (
+   446→   446→                    <CustomerTableRow
+   447→   447→                      key={row.customerId}
+   448→   448→                      row={row}
+   449→   449→                      index={(currentPage - 1) * pageSize + i + 1}
+   450→   450→                      onClick={() => setSelectedCustomerId(row.customerId)}
+   451→   451→                    />
+   452→   452→                  ))
+   453→   453→                )}
+   454→   454→              </tbody>
+   455→   455→            </table>
+   456→   456→          </div>
+   457→   457→        </div>
+   458→   458→
+   459→   459→        {/* Pagination bar */}
+   460→   460→        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+   461→   461→          <div className="flex items-center gap-2 text-xs text-default-500">
+   462→   462→            <span>
+   463→   463→              Showing{" "}
+   464→   464→              <span className="font-medium text-default-700">{start}</span>–
+   465→   465→              <span className="font-medium text-default-700">{end}</span> of{" "}
+   466→   466→              <span className="font-medium text-default-700">
+   467→   467→                {filtered.length.toLocaleString()}
+   468→   468→              </span>
+   469→   469→            </span>
+   470→   470→          </div>
+   471→   471→
+   472→   472→          <div className="flex items-center gap-1">
+   473→   473→            <Button
+   474→   474→              size="sm"
+   475→   475→              variant="flat"
+   476→   476→              isDisabled={currentPage <= 1}
+   477→   477→              onPress={() => setPage((p) => Math.max(1, p - 1))}
+   478→   478→              isIconOnly
+   479→   479→              aria-label="Previous page"
+   480→   480→            >
+   481→   481→              <ChevronLeft className="h-4 w-4" />
+   482→   482→            </Button>
+   483→   483→            <span className="text-xs text-default-600 px-2">
+   484→   484→              Page <span className="font-medium">{currentPage}</span> of{" "}
+   485→   485→              <span className="font-medium">{totalPages}</span>
+   486→   486→            </span>
+   487→   487→            <Button
+   488→   488→              size="sm"
+   489→   489→              variant="flat"
+   490→   490→              isDisabled={currentPage >= totalPages}
+   491→   491→              onPress={() => setPage((p) => Math.min(totalPages, p + 1))}
+   492→   492→              isIconOnly
+   493→   493→              aria-label="Next page"
+   494→   494→            >
+   495→   495→              <ChevronRight className="h-4 w-4" />
+   496→   496→            </Button>
+   497→   497→          </div>
+   498→   498→        </div>
+   499→   499→      </Card.Content>
+   500→   500→
+   501→   501→      {/* Customer transaction drawer */}
+   502→   502→      {selectedCustomerId && (
+   503→   503→        <CustomerTxDrawer
+   504→   504→          customerId={selectedCustomerId}
+   505→   505→          datasetId={activeDatasetId}
+   506→   506→          onClose={() => setSelectedCustomerId(null)}
+   507→   507→        />
+   508→   508→      )}
+   509→   509→    </Card>
+   510→   510→  );
+   511→   511→}
+   512→   512→
+   513→   513→// ---------------------------------------------------------------------------
+   514→   514→// Sub-components
+   515→   515→// ---------------------------------------------------------------------------
+   516→   516→
+   517→   517→function CustomerTableRow({
+   518→   518→  row,
+   519→   519→  index,
+   520→   520→  onClick,
+   521→   521→}: {
+   522→   522→  row: DashboardCustomerRow;
+   523→   523→  index: number;
+   524→   524→  onClick: () => void;
+   525→   525→}) {
+   526→   526→  const segColor = row.segment ? segmentColor(row.segment) : "#64748b";
+   527→   527→  const clColor =
+   528→   528→    row.cluster != null ? clusterColor(row.cluster) : "#64748b";
+   529→   529→
+   530→   530→  return (
+   531→   531→    <tr
+   532→   532→      onClick={onClick}
+   533→   533→      className="border-t border-default-100 hover:bg-default-50 cursor-pointer"
+   534→   534→    >
+   535→   535→      <td className="px-3 py-1.5 text-default-400 text-xs tabular-nums">
+   536→   536→        {index}
+   537→   537→      </td>
+   538→   538→      <td className="px-3 py-1.5 font-mono text-default-700 whitespace-nowrap">
+   539→   539→        {row.customerId}
+   540→   540→      </td>
+   541→   541→      <td className="px-3 py-1.5 text-right tabular-nums text-default-600 whitespace-nowrap">
+   542→   542→        {row.recencyDays}d
+   543→   543→      </td>
+   544→   544→      <td className="px-3 py-1.5 text-right tabular-nums text-default-600 whitespace-nowrap">
+   545→   545→        {row.frequency}
+   546→   546→      </td>
+   547→   547→      <td className="px-3 py-1.5 text-right tabular-nums font-medium text-default-800 whitespace-nowrap">
+   548→   548→        £{fmtMoney(row.monetary)}
+   549→   549→      </td>
+   550→   550→      <td className="px-3 py-1.5 text-center whitespace-nowrap">
+   551→   551→        {row.score ? (
+   552→   552→          <span className="inline-flex items-center gap-0.5 font-mono font-semibold tabular-nums">
+   553→   553→            {row.score.split("").map((d, j) => (
+   554→   554→              <span
+   555→   555→                key={j}
+   556→   556→                className={
+   557→   557→                  d === "5"
+   558→   558→                    ? "text-success"
+   559→   559→                    : d === "1"
+   560→   560→                      ? "text-danger"
+   561→   561→                      : "text-default-700"
+   562→   562→                }
+   563→   563→              >
+   564→   564→                {d}
+   565→   565→              </span>
+   566→   566→            ))}
+   567→   567→          </span>
+   568→   568→        ) : (
+   569→   569→          <span className="text-default-300">—</span>
+   570→   570→        )}
+   571→   571→      </td>
+   572→   572→      <td className="px-3 py-1.5 whitespace-nowrap">
+   573→   573→        {row.segment ? (
+   574→   574→          <span
+   575→   575→            className="inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-xs font-medium"
+   576→   576→            style={{
+   577→   577→              backgroundColor: segColor + "1a",
+   578→   578→              color: segColor,
+   579→   579→            }}
+   580→   580→          >
+   581→   581→            {row.segment}
+   582→   582→          </span>
+   583→   583→        ) : (
+   584→   584→          <span className="text-default-300">—</span>
+   585→   585→        )}
+   586→   586→      </td>
+   587→   587→      <td className="px-3 py-1.5 text-center whitespace-nowrap">
+   588→   588→        {row.cluster != null ? (
+   589→   589→          <span
+   590→   590→            className="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium"
+   591→   591→            style={{
+   592→   592→              backgroundColor: clColor + "1a",
+   593→   593→              color: clColor,
+   594→   594→            }}
+   595→   595→          >
+   596→   596→            C{row.cluster}
+   597→   597→          </span>
+   598→   598→        ) : (
+   599→   599→          <span className="text-default-300">—</span>
+   600→   600→        )}
+   601→   601→      </td>
+   602→   602→    </tr>
+   603→   603→  );
+   604→   604→}
+   605→   605→
+   606→   606→function CustomerTxDrawer({
+   607→   607→  customerId,
+   608→   608→  datasetId,
+   609→   609→  onClose,
+   610→   610→}: {
+   611→   611→  customerId: string;
+   612→   612→  datasetId: string;
+   613→   613→  onClose: () => void;
+   614→   614→}) {
+   615→   615→  const { data, isLoading, error } = useQuery({
+   616→   616→    queryKey: ["customer-tx", datasetId, customerId],
+   617→   617→    queryFn: async () => {
+   618→   618→      const res = await fetch(
+   619→   619→        `/api/datasets/${datasetId}/transactions?customerId=${customerId}&pageSize=100`
+   620→   620→      );
+   621→   621→      if (!res.ok) throw new Error("Failed to load transactions");
+   622→   622→      return (await res.json()) as PaginatedTransactions;
+   623→   623→    },
+   624→   624→    enabled: !!customerId,
+   625→   625→  });
+   626→   626→
+   627→   627→  const rows = data?.rows ?? [];
+   628→   628→  const totalRevenue = rows.reduce(
+   629→   629→    (sum, r) => sum + (r.isCancelled ? 0 : r.totalPrice),
+   630→   630→    0
+   631→   631→  );
+   632→   632→
+   633→   633→  return (
+   634→   634→    <Modal
+   635→   635→      defaultOpen
+   636→   636→      onOpenChange={(open) => {
+   637→   637→        if (!open) onClose();
+   638→   638→      }}
+   639→   639→    >
+   640→   640→      <Modal.Backdrop />
+   641→   641→      <Modal.Container>
+   642→   642→        <Modal.Dialog className="max-w-4xl">
+   643→   643→          <Modal.Header className="px-6 pt-6 pb-2">
+   644→   644→            <Modal.Heading className="text-base font-semibold">
+   645→   645→              Customer {customerId} — transactions
+   646→   646→            </Modal.Heading>
+   647→   647→          </Modal.Header>
+   648→   648→          <Modal.Body className="px-6 pb-2">
+   649→   649→            {isLoading ? (
+   650→   650→              <div className="flex items-center justify-center py-10 gap-2 text-sm text-default-500">
+   651→   651→                <Spinner size="sm" /> Loading transactions…
+   652→   652→              </div>
+   653→   653→            ) : error ? (
+   654→   654→              <p className="py-8 text-center text-sm text-danger">
+   655→   655→                {(error as Error).message}
+   656→   656→              </p>
+   657→   657→            ) : rows.length === 0 ? (
+   658→   658→              <p className="py-8 text-center text-sm text-default-500">
+   659→   659→                No transactions found for this customer.
+   660→   660→              </p>
+   661→   661→            ) : (
+   662→   662→              <>
+   663→   663→                <p className="text-xs text-default-500 mb-2">
+   664→   664→                  <span className="font-medium text-default-700">
+   665→   665→                    {data?.total.toLocaleString()}
+   666→   666→                  </span>{" "}
+   667→   667→                  transactions ·{" "}
+   668→   668→                  <span className="font-medium text-default-700">
+   669→   669→                    £{fmtMoney(totalRevenue)}
+   670→   670→                  </span>{" "}
+   671→   671→                  revenue
+   672→   672→                  {data && data.total > rows.length && (
+   673→   673→                    <>
+   674→   674→                      {" "}
+   675→   675→                      · showing first{" "}
+   676→   676→                      <span className="font-medium text-default-700">
+   677→   677→                        {rows.length}
+   678→   678→                      </span>
+   679→   679→                    </>
+   680→   680→                  )}
+   681→   681→                </p>
+   682→   682→
+   683→   683→                <div className="rounded-lg border border-default-200 overflow-hidden">
+   684→   684→                  <div className="max-h-80 overflow-y-auto scrollbar-thin">
+   685→   685→                    <table className="w-full text-xs">
+   686→   686→                      <thead className="bg-default-100 sticky top-0">
+   687→   687→                        <tr>
+   688→   688→                          <th className="px-2 py-2 font-medium text-default-600 text-left whitespace-nowrap">
+   689→   689→                            Invoice
+   690→   690→                          </th>
+   691→   691→                          <th className="px-2 py-2 font-medium text-default-600 text-left whitespace-nowrap">
+   692→   692→                            Date
+   693→   693→                          </th>
+   694→   694→                          <th className="px-2 py-2 font-medium text-default-600 text-left whitespace-nowrap">
+   695→   695→                            StockCode
+   696→   696→                          </th>
+   697→   697→                          <th className="px-2 py-2 font-medium text-default-600 text-left">
+   698→   698→                            Description
+   699→   699→                          </th>
+   700→   700→                          <th className="px-2 py-2 font-medium text-default-600 text-right whitespace-nowrap">
+   701→   701→                            Qty
+   702→   702→                          </th>
+   703→   703→                          <th className="px-2 py-2 font-medium text-default-600 text-right whitespace-nowrap">
+   704→   704→                            Unit £
+   705→   705→                          </th>
+   706→   706→                          <th className="px-2 py-2 font-medium text-default-600 text-right whitespace-nowrap">
+   707→   707→                            Total £
+   708→   708→                          </th>
+   709→   709→                          <th className="px-2 py-2 font-medium text-default-600 text-left whitespace-nowrap">
+   710→   710→                            Country
+   711→   711→                          </th>
+   712→   712→                        </tr>
+   713→   713→                      </thead>
+   714→   714→                      <tbody>
+   715→   715→                        {rows.map((r) => {
+   716→   716→                          const cancelled = r.isCancelled;
+   717→   717→                          return (
+   718→   718→                            <tr
+   719→   719→                              key={r.id}
+   720→   720→                              className={`border-t border-default-100 hover:bg-default-50 ${
+   721→   721→                                cancelled ? "bg-danger-50/40" : ""
+   722→   722→                              }`}
+   723→   723→                            >
+   724→   724→                              <td className="px-2 py-1.5 font-mono text-default-700 whitespace-nowrap">
+   725→   725→                                {r.invoiceNo}
+   726→   726→                              </td>
+   727→   727→                              <td className="px-2 py-1.5 text-default-600 whitespace-nowrap">
+   728→   728→                                {fmtDate(r.invoiceDate)}
+   729→   729→                              </td>
+   730→   730→                              <td className="px-2 py-1.5 font-mono text-default-700 whitespace-nowrap">
+   731→   731→                                {r.stockCode}
+   732→   732→                              </td>
+   733→   733→                              <td className="px-2 py-1.5 text-default-600 max-w-[220px] truncate">
+   734→   734→                                {r.description ?? "—"}
+   735→   735→                              </td>
+   736→   736→                              <td
+   737→   737→                                className={`px-2 py-1.5 text-right tabular-nums whitespace-nowrap ${
+   738→   738→                                  cancelled
+   739→   739→                                    ? "text-danger font-medium"
+   740→   740→                                    : "text-default-700"
+   741→   741→                                }`}
+   742→   742→                              >
+   743→   743→                                {r.quantity}
+   744→   744→                              </td>
+   745→   745→                              <td className="px-2 py-1.5 text-right tabular-nums text-default-700 whitespace-nowrap">
+   746→   746→                                {r.unitPrice.toFixed(2)}
+   747→   747→                              </td>
+   748→   748→                              <td
+   749→   749→                                className={`px-2 py-1.5 text-right tabular-nums whitespace-nowrap ${
+   750→   750→                                  cancelled
+   751→   751→                                    ? "text-danger font-medium"
+   752→   752→                                    : "text-default-800 font-medium"
+   753→   753→                                }`}
+   754→   754→                              >
+   755→   755→                                {r.totalPrice.toFixed(2)}
+   756→   756→                              </td>
+   757→   757→                              <td className="px-2 py-1.5 text-default-600 whitespace-nowrap">
+   758→   758→                                {r.country ?? "—"}
+   759→   759→                              </td>
+   760→   760→                            </tr>
+   761→   761→                          );
+   762→   762→                        })}
+   763→   763→                      </tbody>
+   764→   764→                    </table>
+   765→   765→                  </div>
+   766→   766→                </div>
+   767→   767→              </>
+   768→   768→            )}
+   769→   769→          </Modal.Body>
+   770→   770→          <Modal.Footer className="px-6 pb-6 pt-2">
+   771→   771→            <Button variant="flat" onPress={onClose}>
+   772→   772→              Close
+   773→   773→            </Button>
+   774→   774→          </Modal.Footer>
+   775→   775→        </Modal.Dialog>
+   776→   776→      </Modal.Container>
+   777→   777→    </Modal>
+   778→   778→  );
+   779→   779→}
+   780→   780→
+   781→   781→// ---------------------------------------------------------------------------
+   782→   782→// Helpers
+   783→   783→// ---------------------------------------------------------------------------
+   784→   784→
+   785→   785→function fmtDate(iso: string) {
+   786→   786→  const d = new Date(iso);
+   787→   787→  return d.toLocaleString("en-GB", {
+   788→   788→    day: "2-digit",
+   789→   789→    month: "short",
+   790→   790→    year: "numeric",
+   791→   791→    hour: "2-digit",
+   792→   792→    minute: "2-digit",
+   793→   793→  });
+   794→   794→}
+   795→   795→
+   796→   796→function Th({
+   797→   797→  label,
+   798→   798→  active,
+   799→   799→  dir,
+   800→   800→  onClick,
+   801→   801→  align = "left",
+   802→   802→  mono = false,
+   803→   803→}: {
+   804→   804→  label: string;
+   805→   805→  active?: boolean;
+   806→   806→  dir?: SortDir;
+   807→   807→  onClick?: () => void;
+   808→   808→  align?: "left" | "right" | "center";
+   809→   809→  mono?: boolean;
+   810→   810→}) {
+   811→   811→  const alignClass =
+   812→   812→    align === "right"
+   813→   813→      ? "text-right"
+   814→   814→      : align === "center"
+   815→   815→        ? "text-center"
+   816→   816→        : "text-left";
+   817→   817→  return (
+   818→   818→    <th
+   819→   819→      className={`px-3 py-2 font-medium text-default-600 whitespace-nowrap select-none ${alignClass} ${
+   820→   820→        mono ? "font-mono font-medium" : ""
+   821→   821→      }`}
+   822→   822→    >
+   823→   823→      {onClick ? (
+   824→   824→        <button
+   825→   825→          type="button"
+   826→   826→          onClick={onClick}
+   827→   827→          className={`inline-flex items-center gap-1 hover:text-default-900 ${
+   828→   828→            align === "right"
+   829→   829→              ? "flex-row-reverse"
+   830→   830→              : align === "center"
+   831→   831→                ? "justify-center"
+   832→   832→                : ""
+   833→   833→          }`}
+   834→   834→        >
+   835→   835→          {label}
+   836→   836→          {active ? (
+   837→   837→            dir === "asc" ? (
+   838→   838→              <ArrowUp className="h-3 w-3 text-primary" />
+   839→   839→            ) : (
+   840→   840→              <ArrowDown className="h-3 w-3 text-primary" />
+   841→   841→            )
+   842→   842→          ) : (
+   843→   843→            <ArrowUpDown className="h-3 w-3 text-default-300" />
+   844→   844→          )}
+   845→   845→        </button>
+   846→   846→      ) : (
+   847→   847→        label
+   848→   848→      )}
+   849→   849→    </th>
+   850→   850→  );
+   851→   851→}
+   852→   852→

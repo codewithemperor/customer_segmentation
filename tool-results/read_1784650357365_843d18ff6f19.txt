@@ -1,0 +1,738 @@
+     1→     1→"use client";
+     2→     2→
+     3→     3→import { useState, useMemo, useEffect } from "react";
+     4→     4→import { Button, Card, Spinner, toast } from "@heroui/react";
+     5→     5→import {
+     6→     6→  Play,
+     7→     7→  Loader2,
+     8→     8→  Boxes,
+     9→     9→  Inbox,
+    10→    10→  Sparkles,
+    11→    11→  ArrowUpDown,
+    12→    12→  ArrowUp,
+    13→    13→  ArrowDown,
+    14→    14→} from "lucide-react";
+    15→    15→import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+    16→    16→import {
+    17→    17→  LineChart,
+    18→    18→  Line,
+    19→    19→  XAxis,
+    20→    20→  YAxis,
+    21→    21→  Tooltip,
+    22→    22→  ResponsiveContainer,
+    23→    23→  ReferenceDot,
+    24→    24→  CartesianGrid,
+    25→    25→  BarChart,
+    26→    26→  Bar,
+    27→    27→  Cell,
+    28→    28→} from "recharts";
+    29→    29→import { useAppStore } from "@/stores/app-store";
+    30→    30→import type {
+    31→    31→  SegmentResultApiResponse,
+    32→    32→  KmeansLabel,
+    33→    33→  DiagnosticsResult,
+    34→    34→} from "@/lib/segmentation/types";
+    35→    35→import {
+    36→    36→  buildClusterDistribution,
+    37→    37→  CLUSTER_COLORS,
+    38→    38→  fmtMoney,
+    39→    39→} from "./segment-helpers";
+    40→    40→
+    41→    41→type SortKey = "customerId" | "cluster" | "recencyDays" | "frequency" | "monetary";
+    42→    42→type SortDir = "asc" | "desc";
+    43→    43→
+    44→    44→const PREVIEW_SIZE = 25;
+    45→    45→
+    46→    46→/**
+    47→    47→ * K-Means view — k slider, diagnostics (elbow + silhouette), run button,
+    48→    48→ * cluster distribution chart, and a sortable labelled-customer preview.
+    49→    49→ */
+    50→    50→export function KmeansView() {
+    51→    51→  const activeDatasetId = useAppStore((s) => s.activeDatasetId);
+    52→    52→  const kmeansK = useAppStore((s) => s.kmeansK);
+    53→    53→  const setKmeansK = useAppStore((s) => s.setKmeansK);
+    54→    54→  const kmeansSeed = useAppStore((s) => s.kmeansSeed);
+    55→    55→  const qc = useQueryClient();
+    56→    56→  const [sortBy, setSortBy] = useState<SortKey>("monetary");
+    57→    57→  const [sortDir, setSortDir] = useState<SortDir>("desc");
+    58→    58→  const [showDiagnostics, setShowDiagnostics] = useState(false);
+    59→    59→
+    60→    60→  // Load existing K-Means result
+    61→    61→  const { data, isLoading } = useQuery({
+    62→    62→    queryKey: ["segment-result", activeDatasetId, "kmeans"],
+    63→    63→    queryFn: async () => {
+    64→    64→      const res = await fetch(
+    65→    65→        `/api/segments?datasetId=${activeDatasetId}&method=kmeans`
+    66→    66→      );
+    67→    67→      if (res.status === 404) return null;
+    68→    68→      if (!res.ok) {
+    69→    69→        const err = await res.json().catch(() => ({}));
+    70→    70→        throw new Error(err.error || "Failed to load K-Means result");
+    71→    71→      }
+    72→    72→      return (await res.json()) as SegmentResultApiResponse;
+    73→    73→    },
+    74→    74→    enabled: !!activeDatasetId,
+    75→    75→  });
+    76→    76→
+    77→    77→  // Diagnostics (elbow + silhouette) — computed on demand
+    78→    78→  const { data: diagnostics, isLoading: diagLoading } = useQuery({
+    79→    79→    queryKey: ["diagnostics", activeDatasetId, kmeansSeed],
+    80→    80→    queryFn: async () => {
+    81→    81→      const res = await fetch(
+    82→    82→        `/api/diagnostics?datasetId=${activeDatasetId}&seed=${kmeansSeed}`
+    83→    83→      );
+    84→    84→      if (!res.ok) {
+    85→    85→        const err = await res.json().catch(() => ({}));
+    86→    86→        throw new Error(err.error || "Diagnostics failed");
+    87→    87→      }
+    88→    88→      return (await res.json()) as DiagnosticsResult;
+    89→    89→    },
+    90→    90→    enabled: !!activeDatasetId && showDiagnostics,
+    91→    91→  });
+    92→    92→
+    93→    93→  const runMutation = useMutation({
+    94→    94→    mutationFn: async () => {
+    95→    95→      const res = await fetch("/api/kmeans", {
+    96→    96→        method: "POST",
+    97→    97→        headers: { "Content-Type": "application/json" },
+    98→    98→        body: JSON.stringify({
+    99→    99→          datasetId: activeDatasetId,
+   100→   100→          k: kmeansK,
+   101→   101→          seed: kmeansSeed,
+   102→   102→        }),
+   103→   103→      });
+   104→   104→      if (!res.ok) {
+   105→   105→        const err = await res.json().catch(() => ({}));
+   106→   106→        throw new Error(err.error || "K-Means failed");
+   107→   107→      }
+   108→   108→      return (await res.json()) as SegmentResultApiResponse;
+   109→   109→    },
+   110→   110→    onSuccess: (result) => {
+   111→   111→      qc.setQueryData(["segment-result", activeDatasetId, "kmeans"], result);
+   112→   112→      const labels = result.labels as KmeansLabel[];
+   113→   113→      const metrics = result.metrics as {
+   114→   114→        inertia: number;
+   115→   115→        silhouette: number;
+   116→   116→        iterations: number;
+   117→   117→        clusterSizes: number[];
+   118→   118→        k: number;
+   119→   119→      };
+   120→   120→      toast.success("K-Means complete", {
+   121→   121→        description: `k=${metrics.k} · ${labels.length} customers · ${metrics.iterations} iterations · silhouette ${metrics.silhouette.toFixed(3)}`,
+   122→   122→      });
+   123→   123→    },
+   124→   124→    onError: (err: Error) => {
+   125→   125→      toast.danger("K-Means failed", { description: err.message });
+   126→   126→    },
+   127→   127→  });
+   128→   128→
+   129→   129→  const labels = (data?.labels as KmeansLabel[] | undefined) ?? [];
+   130→   130→  const metrics = data?.metrics as
+   131→   131→    | {
+   132→   132→        inertia: number;
+   133→   133→        silhouette: number;
+   134→   134→        iterations: number;
+   135→   135→        clusterSizes: number[];
+   136→   136→        k: number;
+   137→   137→        seed: number;
+   138→   138→      }
+   139→   139→    | undefined;
+   140→   140→
+   141→   141→  const distribution = useMemo(
+   142→   142→    () => buildClusterDistribution(labels),
+   143→   143→    [labels]
+   144→   144→  );
+   145→   145→
+   146→   146→  const previewRows = useMemo(() => {
+   147→   147→    if (!labels.length) return [];
+   148→   148→    const sorted = [...labels].sort((a, b) => {
+   149→   149→      const dir = sortDir === "asc" ? 1 : -1;
+   150→   150→      if (sortBy === "customerId") {
+   151→   151→        return a.customerId < b.customerId ? -dir : a.customerId > b.customerId ? dir : 0;
+   152→   152→      }
+   153→   153→      if (sortBy === "cluster") {
+   154→   154→        return (a.cluster - b.cluster) * dir;
+   155→   155→      }
+   156→   156→      return (a[sortBy] - b[sortBy]) * dir;
+   157→   157→    });
+   158→   158→    return sorted.slice(0, PREVIEW_SIZE);
+   159→   159→  }, [labels, sortBy, sortDir]);
+   160→   160→
+   161→   161→  function toggleSort(col: SortKey) {
+   162→   162→    if (sortBy === col) {
+   163→   163→      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+   164→   164→    } else {
+   165→   165→      setSortBy(col);
+   166→   166→      setSortDir(col === "customerId" ? "asc" : "desc");
+   167→   167→    }
+   168→   168→  }
+   169→   169→
+   170→   170→  function useOptimalK() {
+   171→   171→    if (diagnostics?.optimalK) {
+   172→   172→      setKmeansK(diagnostics.optimalK);
+   173→   173→      toast.info(`Optimal k = ${diagnostics.optimalK}`, {
+   174→   174→        description: "Silhouette argmax — click Run to cluster with this k.",
+   175→   175→      });
+   176→   176→    }
+   177→   177→  }
+   178→   178→
+   179→   179→  if (!activeDatasetId) {
+   180→   180→    return (
+   181→   181→      <Card className="border border-default-200">
+   182→   182→        <Card.Content className="flex flex-col items-center justify-center py-10 gap-2 text-center">
+   183→   183→          <Inbox className="h-8 w-8 text-default-400" />
+   184→   184→          <p className="text-sm text-default-500">
+   185→   185→            Activate a dataset to run K-Means.
+   186→   186→          </p>
+   187→   187→        </Card.Content>
+   188→   188→      </Card>
+   189→   189→    );
+   190→   190→  }
+   191→   191→
+   192→   192→  return (
+   193→   193→    <div className="space-y-4">
+   194→   194→      {/* Controls */}
+   195→   195→      <Card className="border border-default-200">
+   196→   196→        <Card.Content className="py-4 px-6 space-y-4">
+   197→   197→          <div className="flex items-start gap-3">
+   198→   198→            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10 text-primary shrink-0">
+   199→   199→              <Boxes className="h-5 w-5" />
+   200→   200→            </div>
+   201→   201→            <div className="flex-1 min-w-0">
+   202→   202→              <p className="text-sm font-medium text-default-800">
+   203→   203→                K-Means++ Clustering
+   204→   204→              </p>
+   205→   205→              <p className="text-xs text-default-500">
+   206→   206→                log1p + z-score standardize, k-means++ init, Lloyd iteration.
+   207→   207→                Deterministic (seed {kmeansSeed}).
+   208→   208→              </p>
+   209→   209→            </div>
+   210→   210→          </div>
+   211→   211→
+   212→   212→          {/* K slider + diagnostics toggle */}
+   213→   213→          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+   214→   214→            <div>
+   215→   215→              <label className="flex items-center justify-between text-sm mb-2">
+   216→   216→                <span className="font-medium text-default-700">
+   217→   217→                  Number of clusters (k)
+   218→   218→                </span>
+   219→   219→                <span className="font-mono font-semibold text-primary tabular-nums">
+   220→   220→                  {kmeansK}
+   221→   221→                </span>
+   222→   222→              </label>
+   223→   223→              <input
+   224→   224→                type="range"
+   225→   225→                min={2}
+   226→   226→                max={10}
+   227→   227→                step={1}
+   228→   228→                value={kmeansK}
+   229→   229→                onChange={(e) => setKmeansK(Number(e.target.value))}
+   230→   230→                className="w-full accent-primary"
+   231→   231→              />
+   232→   232→              <div className="flex justify-between text-[10px] text-default-400 mt-1">
+   233→   233→                <span>2</span>
+   234→   234→                <span>10</span>
+   235→   235→              </div>
+   236→   236→            </div>
+   237→   237→            <div className="flex flex-col gap-2 justify-end">
+   238→   238→              <Button
+   239→   239→                size="sm"
+   240→   240→                variant="flat"
+   241→   241→                color="primary"
+   242→   242→                onPress={() => setShowDiagnostics(true)}
+   243→   243→                isDisabled={showDiagnostics && diagLoading}
+   244→   244→                startContent={
+   245→   245→                  showDiagnostics && diagLoading ? (
+   246→   246→                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+   247→   247→                  ) : (
+   248→   248→                    <Sparkles className="h-3.5 w-3.5" />
+   249→   249→                  )
+   250→   250→                }
+   251→   251→              >
+   252→   252→                {showDiagnostics
+   253→   253→                  ? diagLoading
+   254→   254→                    ? "Computing…"
+   255→   255→                    : "Refresh diagnostics"
+   256→   256→                  : "Show optimal-k diagnostics"}
+   257→   257→              </Button>
+   258→   258→              {diagnostics && (
+   259→   259→                <Button
+   260→   260→                  size="sm"
+   261→   261→                  variant="flat"
+   262→   262→                  onPress={useOptimalK}
+   263→   263→                  className="text-xs"
+   264→   264→                >
+   265→   265→                  Use optimal k = {diagnostics.optimalK}
+   266→   266→                </Button>
+   267→   267→              )}
+   268→   268→            </div>
+   269→   269→          </div>
+   270→   270→
+   271→   271→          {/* Run button */}
+   272→   272→          <div className="flex items-center gap-3">
+   273→   273→            <Button
+   274→   274→              color="primary"
+   275→   275→              size="md"
+   276→   276→              onPress={() => runMutation.mutate()}
+   277→   277→              isDisabled={runMutation.isPending}
+   278→   278→            >
+   279→   279→              {runMutation.isPending ? (
+   280→   280→                <Loader2 className="h-4 w-4 animate-spin" />
+   281→   281→              ) : (
+   282→   282→                <Play className="h-4 w-4" />
+   283→   283→              )}
+   284→   284→              {runMutation.isPending
+   285→   285→                ? "Clustering…"
+   286→   286→                : data
+   287→   287→                  ? `Re-run K-Means (k=${kmeansK})`
+   288→   288→                  : `Run K-Means (k=${kmeansK})`}
+   289→   289→            </Button>
+   290→   290→          </div>
+   291→   291→        </Card.Content>
+   292→   292→      </Card>
+   293→   293→
+   294→   294→      {isLoading && (
+   295→   295→        <Card className="border border-default-200">
+   296→   296→          <Card.Content className="flex items-center justify-center py-8 gap-2 text-sm text-default-500">
+   297→   297→            <Spinner size="sm" /> Loading previous result…
+   298→   298→          </Card.Content>
+   299→   299→        </Card>
+   300→   300→      )}
+   301→   301→
+   302→   302→      {!isLoading && !data && !runMutation.isPending && (
+   303→   303→        <Card className="border border-dashed border-default-200">
+   304→   304→          <Card.Content className="py-8 text-center text-sm text-default-500">
+   305→   305→            No K-Means result yet — pick k and click{" "}
+   306→   306→            <span className="font-medium text-default-700">Run K-Means</span>.
+   307→   307→          </Card.Content>
+   308→   308→        </Card>
+   309→   309→      )}
+   310→   310→
+   311→   311→      {/* Diagnostics charts */}
+   312→   312→      {showDiagnostics && (
+   313→   313→        <Card className="border border-default-200">
+   314→   314→          <Card.Header className="px-6 pt-6 pb-2">
+   315→   315→            <Card.Title className="text-base font-semibold">
+   316→   316→              Optimal-k Diagnostics
+   317→   317→            </Card.Title>
+   318→   318→            <Card.Description className="text-sm text-default-500">
+   319→   319→              Elbow (inertia — lower is better) and silhouette (higher is
+   320→   320→              better) for k = 2…10. The silhouette peak suggests the natural
+   321→   321→              cluster count.
+   322→   322→            </Card.Description>
+   323→   323→          </Card.Header>
+   324→   324→          <Card.Content className="px-6 pb-6 pt-2">
+   325→   325→            {diagLoading ? (
+   326→   326→              <div className="flex items-center justify-center h-64 gap-2 text-sm text-default-500">
+   327→   327→                <Spinner size="sm" /> Computing 9 k-means runs + silhouettes…
+   328→   328→              </div>
+   329→   329→            ) : diagnostics ? (
+   330→   330→              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+   331→   331→                {/* Elbow */}
+   332→   332→                <div>
+   333→   333→                  <p className="text-xs font-medium text-default-600 mb-2">
+   334→   334→                    Elbow — Inertia vs k
+   335→   335→                  </p>
+   336→   336→                  <div className="h-56">
+   337→   337→                    <ResponsiveContainer width="100%" height="100%">
+   338→   338→                      <LineChart
+   339→   339→                        data={diagnostics.elbow}
+   340→   340→                        margin={{ top: 4, right: 12, bottom: 4, left: 0 }}
+   341→   341→                      >
+   342→   342→                        <CartesianGrid
+   343→   343→                          strokeDasharray="3 3"
+   344→   344→                          stroke="currentColor"
+   345→   345→                          className="text-default-200"
+   346→   346→                        />
+   347→   347→                        <XAxis
+   348→   348→                          dataKey="k"
+   349→   349→                          tick={{ fontSize: 11, fill: "currentColor" }}
+   350→   350→                          className="text-default-500"
+   351→   351→                        />
+   352→   352→                        <YAxis
+   353→   353→                          tick={{ fontSize: 11, fill: "currentColor" }}
+   354→   354→                          className="text-default-500"
+   355→   355→                        />
+   356→   356→                        <Tooltip
+   357→   357→                          contentStyle={{
+   358→   358→                            fontSize: 11,
+   359→   359→                            borderRadius: 8,
+   360→   360→                            border: "1px solid var(--heroui-default-200)",
+   361→   361→                          }}
+   362→   362→                        />
+   363→   363→                        <Line
+   364→   364→                          type="monotone"
+   365→   365→                          dataKey="inertia"
+   366→   366→                          stroke="#0d9488"
+   367→   367→                          strokeWidth={2}
+   368→   368→                          dot={{ r: 3 }}
+   369→   369→                        />
+   370→   370→                        <ReferenceDot
+   371→   371→                          x={diagnostics.optimalK}
+   372→   372→                          y={
+   373→   373→                            diagnostics.elbow.find(
+   374→   374→                              (e) => e.k === diagnostics.optimalK
+   375→   375→                            )?.inertia ?? 0
+   376→   376→                          }
+   377→   377→                          r={6}
+   378→   378→                          fill="#0d9488"
+   379→   379→                          stroke="#fff"
+   380→   380→                          strokeWidth={2}
+   381→   381→                        />
+   382→   382→                      </LineChart>
+   383→   383→                    </ResponsiveContainer>
+   384→   384→                  </div>
+   385→   385→                </div>
+   386→   386→
+   387→   387→                {/* Silhouette */}
+   388→   388→                <div>
+   389→   389→                  <p className="text-xs font-medium text-default-600 mb-2">
+   390→   390→                    Silhouette vs k — peak = optimal k
+   391→   391→                  </p>
+   392→   392→                  <div className="h-56">
+   393→   393→                    <ResponsiveContainer width="100%" height="100%">
+   394→   394→                      <LineChart
+   395→   395→                        data={diagnostics.silhouette}
+   396→   396→                        margin={{ top: 4, right: 12, bottom: 4, left: 0 }}
+   397→   397→                      >
+   398→   398→                        <CartesianGrid
+   399→   399→                          strokeDasharray="3 3"
+   400→   400→                          stroke="currentColor"
+   401→   401→                          className="text-default-200"
+   402→   402→                        />
+   403→   403→                        <XAxis
+   404→   404→                          dataKey="k"
+   405→   405→                          tick={{ fontSize: 11, fill: "currentColor" }}
+   406→   406→                          className="text-default-500"
+   407→   407→                        />
+   408→   408→                        <YAxis
+   409→   409→                          tick={{ fontSize: 11, fill: "currentColor" }}
+   410→   410→                          className="text-default-500"
+   411→   411→                          domain={[-0.2, 1]}
+   412→   412→                        />
+   413→   413→                        <Tooltip
+   414→   414→                          contentStyle={{
+   415→   415→                            fontSize: 11,
+   416→   416→                            borderRadius: 8,
+   417→   417→                            border: "1px solid var(--heroui-default-200)",
+   418→   418→                          }}
+   419→   419→                        />
+   420→   420→                        <Line
+   421→   421→                          type="monotone"
+   422→   422→                          dataKey="silhouette"
+   423→   423→                          stroke="#ca8a04"
+   424→   424→                          strokeWidth={2}
+   425→   425→                          dot={{ r: 3 }}
+   426→   426→                        />
+   427→   427→                        <ReferenceDot
+   428→   428→                          x={diagnostics.optimalK}
+   429→   429→                          y={
+   430→   430→                            diagnostics.silhouette.find(
+   431→   431→                              (e) => e.k === diagnostics.optimalK
+   432→   432→                            )?.silhouette ?? 0
+   433→   433→                          }
+   434→   434→                          r={6}
+   435→   435→                          fill="#ca8a04"
+   436→   436→                          stroke="#fff"
+   437→   437→                          strokeWidth={2}
+   438→   438→                        />
+   439→   439→                      </LineChart>
+   440→   440→                    </ResponsiveContainer>
+   441→   441→                  </div>
+   442→   442→                </div>
+   443→   443→              </div>
+   444→   444→            ) : (
+   445→   445→              <p className="text-sm text-default-500 py-8 text-center">
+   446→   446→                Click &quot;Show optimal-k diagnostics&quot; to compute.
+   447→   447→              </p>
+   448→   448→            )}
+   449→   449→            {diagnostics && (
+   450→   450→              <p className="mt-3 text-xs text-default-500">
+   451→   451→                Optimal k (silhouette argmax) ={" "}
+   452→   452→                <span className="font-semibold text-primary">
+   453→   453→                  {diagnostics.optimalK}
+   454→   454→                </span>
+   455→   455→                . Click &quot;Use optimal k&quot; above to set the slider.
+   456→   456→              </p>
+   457→   457→            )}
+   458→   458→          </Card.Content>
+   459→   459→        </Card>
+   460→   460→      )}
+   461→   461→
+   462→   462→      {/* Results */}
+   463→   463→      {data && metrics && labels.length > 0 && (
+   464→   464→        <>
+   465→   465→          {/* Metrics strip */}
+   466→   466→          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+   467→   467→            <MiniStat label="Clusters" value={String(metrics.k)} />
+   468→   468→            <MiniStat
+   469→   469→              label="Silhouette"
+   470→   470→              value={metrics.silhouette.toFixed(3)}
+   471→   471→              hint="−1..1, higher=better"
+   472→   472→            />
+   473→   473→            <MiniStat
+   474→   474→              label="Inertia"
+   475→   475→              value={metrics.inertia.toLocaleString("en-GB", { maximumFractionDigits: 1 })}
+   476→   476→              hint="WCSS"
+   477→   477→            />
+   478→   478→            <MiniStat label="Iterations" value={String(metrics.iterations)} />
+   479→   479→          </div>
+   480→   480→
+   481→   481→          {/* Cluster distribution */}
+   482→   482→          <Card className="border border-default-200">
+   483→   483→            <Card.Header className="px-6 pt-6 pb-2">
+   484→   484→              <Card.Title className="text-base font-semibold">
+   485→   485→                Cluster Sizes
+   486→   486→              </Card.Title>
+   487→   487→              <Card.Description className="text-sm text-default-500">
+   488→   488→                {labels.length.toLocaleString()} customers across {metrics.k}{" "}
+   489→   489→                clusters.
+   490→   490→              </Card.Description>
+   491→   491→            </Card.Header>
+   492→   492→            <Card.Content className="px-6 pb-6 pt-2">
+   493→   493→              <div className="h-52 w-full">
+   494→   494→                <ResponsiveContainer width="100%" height="100%">
+   495→   495→                  <BarChart
+   496→   496→                    data={distribution}
+   497→   497→                    margin={{ top: 4, right: 12, bottom: 4, left: 0 }}
+   498→   498→                  >
+   499→   499→                    <XAxis
+   500→   500→                      dataKey="cluster"
+   501→   501→                      tickFormatter={(v) => `C${v}`}
+   502→   502→                      tick={{ fontSize: 11, fill: "currentColor" }}
+   503→   503→                      className="text-default-500"
+   504→   504→                    />
+   505→   505→                    <YAxis
+   506→   506→                      tick={{ fontSize: 11, fill: "currentColor" }}
+   507→   507→                      className="text-default-500"
+   508→   508→                    />
+   509→   509→                    <Tooltip
+   510→   510→                      cursor={{ fill: "rgba(148,163,184,0.1)" }}
+   511→   511→                      content={({ active, payload }) => {
+   512→   512→                        if (!active || !payload?.length) return null;
+   513→   513→                        const d = payload[0].payload as {
+   514→   514→                          cluster: number;
+   515→   515→                          count: number;
+   516→   516→                          pct: number;
+   517→   517→                        };
+   518→   518→                        return (
+   519→   519→                          <div className="rounded-lg border border-default-200 bg-background px-3 py-2 text-xs shadow-lg">
+   520→   520→                            <p className="font-medium text-default-800">
+   521→   521→                              Cluster {d.cluster}
+   522→   522→                            </p>
+   523→   523→                            <p className="text-default-600">
+   524→   524→                              {d.count.toLocaleString()} customers ({d.pct.toFixed(1)}%)
+   525→   525→                            </p>
+   526→   526→                          </div>
+   527→   527→                        );
+   528→   528→                      }}
+   529→   529→                    />
+   530→   530→                    <Bar dataKey="count" radius={[4, 4, 0, 0]}>
+   531→   531→                      {distribution.map((d) => (
+   532→   532→                        <Cell key={d.cluster} fill={d.color} />
+   533→   533→                      ))}
+   534→   534→                    </Bar>
+   535→   535→                  </BarChart>
+   536→   536→                </ResponsiveContainer>
+   537→   537→              </div>
+   538→   538→
+   539→   539→              {/* Cluster legend */}
+   540→   540→              <div className="mt-3 flex flex-wrap gap-2">
+   541→   541→                {distribution.map((d) => (
+   542→   542→                  <div
+   543→   543→                    key={d.cluster}
+   544→   544→                    className="flex items-center gap-1.5 text-xs rounded bg-default-100 px-2 py-1"
+   545→   545→                  >
+   546→   546→                    <span
+   547→   547→                      className="h-2.5 w-2.5 rounded-sm"
+   548→   548→                      style={{ backgroundColor: d.color }}
+   549→   549→                    />
+   550→   550→                    <span className="font-medium text-default-700">
+   551→   551→                      C{d.cluster}
+   552→   552→                    </span>
+   553→   553→                    <span className="text-default-500 tabular-nums">
+   554→   554→                      {d.count} · {d.pct.toFixed(1)}%
+   555→   555→                    </span>
+   556→   556→                  </div>
+   557→   557→                ))}
+   558→   558→              </div>
+   559→   559→            </Card.Content>
+   560→   560→          </Card>
+   561→   561→
+   562→   562→          {/* Labelled customer preview */}
+   563→   563→          <Card className="border border-default-200">
+   564→   564→            <Card.Header className="px-6 pt-6 pb-2">
+   565→   565→              <Card.Title className="text-base font-semibold">
+   566→   566→                Clustered Customers
+   567→   567→              </Card.Title>
+   568→   568→              <Card.Description className="text-sm text-default-500">
+   569→   569→                Showing first {PREVIEW_SIZE} of {labels.length.toLocaleString()} · sortable.
+   570→   570→              </Card.Description>
+   571→   571→            </Card.Header>
+   572→   572→            <Card.Content className="px-6 pb-6 pt-2">
+   573→   573→              <div className="rounded-lg border border-default-200 overflow-hidden">
+   574→   574→                <div className="overflow-x-auto scrollbar-thin">
+   575→   575→                  <table className="w-full text-sm">
+   576→   576→                    <thead className="bg-default-100">
+   577→   577→                      <tr>
+   578→   578→                        <Th label="#" />
+   579→   579→                        <Th
+   580→   580→                          label="Customer"
+   581→   581→                          active={sortBy === "customerId"}
+   582→   582→                          dir={sortDir}
+   583→   583→                          onClick={() => toggleSort("customerId")}
+   584→   584→                          mono
+   585→   585→                        />
+   586→   586→                        <Th
+   587→   587→                          label="Cluster"
+   588→   588→                          active={sortBy === "cluster"}
+   589→   589→                          dir={sortDir}
+   590→   590→                          onClick={() => toggleSort("cluster")}
+   591→   591→                          align="center"
+   592→   592→                        />
+   593→   593→                        <Th
+   594→   594→                          label="Recency (days)"
+   595→   595→                          active={sortBy === "recencyDays"}
+   596→   596→                          dir={sortDir}
+   597→   597→                          onClick={() => toggleSort("recencyDays")}
+   598→   598→                          align="right"
+   599→   599→                        />
+   600→   600→                        <Th
+   601→   601→                          label="Frequency"
+   602→   602→                          active={sortBy === "frequency"}
+   603→   603→                          dir={sortDir}
+   604→   604→                          onClick={() => toggleSort("frequency")}
+   605→   605→                          align="right"
+   606→   606→                        />
+   607→   607→                        <Th
+   608→   608→                          label="Monetary (£)"
+   609→   609→                          active={sortBy === "monetary"}
+   610→   610→                          dir={sortDir}
+   611→   611→                          onClick={() => toggleSort("monetary")}
+   612→   612→                          align="right"
+   613→   613→                        />
+   614→   614→                      </tr>
+   615→   615→                    </thead>
+   616→   616→                    <tbody>
+   617→   617→                      {previewRows.map((l, i) => (
+   618→   618→                        <tr
+   619→   619→                          key={l.customerId}
+   620→   620→                          className="border-t border-default-100 hover:bg-default-50"
+   621→   621→                        >
+   622→   622→                          <td className="px-3 py-1.5 text-default-400 text-xs tabular-nums">
+   623→   623→                            {i + 1}
+   624→   624→                          </td>
+   625→   625→                          <td className="px-3 py-1.5 font-mono text-default-700 whitespace-nowrap">
+   626→   626→                            {l.customerId}
+   627→   627→                          </td>
+   628→   628→                          <td className="px-3 py-1.5 text-center">
+   629→   629→                            <span
+   630→   630→                              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-semibold font-mono"
+   631→   631→                              style={{
+   632→   632→                                backgroundColor:
+   633→   633→                                  (CLUSTER_COLORS[l.cluster % CLUSTER_COLORS.length]) + "1a",
+   634→   634→                                color:
+   635→   635→                                  CLUSTER_COLORS[l.cluster % CLUSTER_COLORS.length],
+   636→   636→                              }}
+   637→   637→                            >
+   638→   638→                              C{l.cluster}
+   639→   639→                            </span>
+   640→   640→                          </td>
+   641→   641→                          <td className="px-3 py-1.5 text-right tabular-nums text-default-600 whitespace-nowrap">
+   642→   642→                            {l.recencyDays}
+   643→   643→                          </td>
+   644→   644→                          <td className="px-3 py-1.5 text-right tabular-nums text-default-600 whitespace-nowrap">
+   645→   645→                            {l.frequency}
+   646→   646→                          </td>
+   647→   647→                          <td className="px-3 py-1.5 text-right tabular-nums font-medium text-default-800 whitespace-nowrap">
+   648→   648→                            {fmtMoney(l.monetary)}
+   649→   649→                          </td>
+   650→   650→                        </tr>
+   651→   651→                      ))}
+   652→   652→                    </tbody>
+   653→   653→                  </table>
+   654→   654→                </div>
+   655→   655→              </div>
+   656→   656→            </Card.Content>
+   657→   657→          </Card>
+   658→   658→        </>
+   659→   659→      )}
+   660→   660→    </div>
+   661→   661→  );
+   662→   662→}
+   663→   663→
+   664→   664→function MiniStat({
+   665→   665→  label,
+   666→   666→  value,
+   667→   667→  hint,
+   668→   668→}: {
+   669→   669→  label: string;
+   670→   670→  value: string;
+   671→   671→  hint?: string;
+   672→   672→}) {
+   673→   673→  return (
+   674→   674→    <div className="rounded-lg bg-default-100 px-3 py-2.5">
+   675→   675→      <p className="text-[11px] uppercase tracking-wide text-default-400">
+   676→   676→        {label}
+   677→   677→      </p>
+   678→   678→      <p className="text-lg font-semibold text-default-800 leading-tight">
+   679→   679→        {value}
+   680→   680→      </p>
+   681→   681→      {hint && <p className="text-[11px] text-default-400 mt-0.5">{hint}</p>}
+   682→   682→    </div>
+   683→   683→  );
+   684→   684→}
+   685→   685→
+   686→   686→function Th({
+   687→   687→  label,
+   688→   688→  active,
+   689→   689→  dir,
+   690→   690→  onClick,
+   691→   691→  align = "left",
+   692→   692→  mono = false,
+   693→   693→}: {
+   694→   694→  label: string;
+   695→   695→  active?: boolean;
+   696→   696→  dir?: SortDir;
+   697→   697→  onClick?: () => void;
+   698→   698→  align?: "left" | "right" | "center";
+   699→   699→  mono?: boolean;
+   700→   700→}) {
+   701→   701→  const alignClass =
+   702→   702→    align === "right" ? "text-right" : align === "center" ? "text-center" : "text-left";
+   703→   703→  return (
+   704→   704→    <th
+   705→   705→      className={`px-3 py-2 font-medium text-default-600 whitespace-nowrap select-none ${alignClass} ${
+   706→   706→        mono ? "font-mono font-medium" : ""
+   707→   707→      }`}
+   708→   708→    >
+   709→   709→      {onClick ? (
+   710→   710→        <button
+   711→   711→          type="button"
+   712→   712→          onClick={onClick}
+   713→   713→          className={`inline-flex items-center gap-1 hover:text-default-900 ${
+   714→   714→            align === "right"
+   715→   715→              ? "flex-row-reverse"
+   716→   716→              : align === "center"
+   717→   717→                ? "justify-center"
+   718→   718→                : ""
+   719→   719→          }`}
+   720→   720→        >
+   721→   721→          {label}
+   722→   722→          {active ? (
+   723→   723→            dir === "asc" ? (
+   724→   724→              <ArrowUp className="h-3 w-3 text-primary" />
+   725→   725→            ) : (
+   726→   726→              <ArrowDown className="h-3 w-3 text-primary" />
+   727→   727→            )
+   728→   728→          ) : (
+   729→   729→            <ArrowUpDown className="h-3 w-3 text-default-300" />
+   730→   730→          )}
+   731→   731→        </button>
+   732→   732→      ) : (
+   733→   733→        label
+   734→   734→      )}
+   735→   735→    </th>
+   736→   736→  );
+   737→   737→}
+   738→   738→

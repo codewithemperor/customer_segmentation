@@ -1,0 +1,82 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String?
+  passwordHash String
+  role         String   @default("analyst") // analyst | admin
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  datasets     Dataset[]
+}
+
+model Dataset {
+  id        String   @id @default(cuid())
+  name      String
+  source    String // "upload" | "sample"
+  ownerId   String
+  owner     User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  rowCount  Int      @default(0)
+  dateMin   DateTime?
+  dateMax   DateTime?
+  createdAt DateTime @default(now())
+
+  transactions   Transaction[]
+  rfmResult      RfmResult?
+  segmentResults SegmentResult[]
+}
+
+model Transaction {
+  id          String   @id @default(cuid())
+  datasetId   String
+  dataset     Dataset  @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  invoiceNo   String
+  stockCode   String
+  description String?
+  quantity    Int
+  invoiceDate DateTime
+  unitPrice   Float
+  totalPrice  Float
+  customerId  String
+  country     String?
+  isCancelled Boolean  @default(false)
+
+  @@index([datasetId, customerId])
+  @@index([datasetId, invoiceDate])
+}
+
+// One per dataset — the customer-level RFM table
+model RfmResult {
+  id            String   @id @default(cuid())
+  datasetId     String   @unique
+  dataset       Dataset  @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  referenceDate DateTime
+  rows          String // JSON: RfmRow[]
+  report        String // JSON: PreprocessReport
+  createdAt     DateTime @default(now())
+}
+
+// One per (dataset, method) — the latest segmentation output
+model SegmentResult {
+  id        String   @id @default(cuid())
+  datasetId String
+  dataset   Dataset  @relation(fields: [datasetId], references: [id], onDelete: Cascade)
+  method    String // "rfm" | "kmeans"
+  params    String // JSON
+  labels    String // JSON: { customerId, label }[]
+  metrics   String // JSON
+  createdAt DateTime @default(now())
+
+  @@unique([datasetId, method])
+}
