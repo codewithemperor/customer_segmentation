@@ -29,7 +29,7 @@ export function Topbar({ onOpenSidebar }: { onOpenSidebar: () => void }) {
       {/* Mobile menu */}
       <Button
         isIconOnly
-        variant="light"
+        variant="ghost"
         size="sm"
         className="md:hidden"
         onPress={onOpenSidebar}
@@ -41,7 +41,7 @@ export function Topbar({ onOpenSidebar }: { onOpenSidebar: () => void }) {
       {/* Active dataset chip */}
       {activeDatasetId ? (
         <Chip
-          variant="flat"
+          variant="outline"
           color="primary"
           size="sm"
           className="hidden sm:flex items-center gap-1"
@@ -50,7 +50,7 @@ export function Topbar({ onOpenSidebar }: { onOpenSidebar: () => void }) {
           Active dataset loaded
         </Chip>
       ) : (
-        <Chip variant="flat" color="warning" size="sm" className="hidden sm:flex">
+        <Chip variant="outline" color="warning" size="sm" className="hidden sm:flex">
           No dataset
         </Chip>
       )}
@@ -59,7 +59,7 @@ export function Topbar({ onOpenSidebar }: { onOpenSidebar: () => void }) {
         {/* Theme toggle */}
         <Button
           isIconOnly
-          variant="light"
+          variant="ghost"
           size="sm"
           onPress={() => setTheme(isDark ? "light" : "dark")}
           aria-label="Toggle theme"
@@ -67,12 +67,15 @@ export function Topbar({ onOpenSidebar }: { onOpenSidebar: () => void }) {
           {isDark ? <Sun className="h-5 w-5" /> : <Moon className="h-5 w-5" />}
         </Button>
 
-        {/* User menu */}
+        {/* User menu — Trigger renders its own <button>, so the inner content
+            must NOT be a <Button> (nested <button> is invalid HTML and crashes
+            hydration under React 19). Use a plain div styled like a button. */}
         <Dropdown.Root>
           <Dropdown.Trigger>
-            <Button
-              variant="light"
-              className="flex items-center gap-2 px-2 py-1 h-auto min-w-0"
+            <div
+              role="button"
+              tabIndex={0}
+              className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1 transition-colors hover:bg-default-100"
               aria-label="User menu"
             >
               <Avatar size="sm" color="primary" className="shrink-0">
@@ -86,7 +89,7 @@ export function Topbar({ onOpenSidebar }: { onOpenSidebar: () => void }) {
                   {user?.email}
                 </span>
               </div>
-            </Button>
+            </div>
           </Dropdown.Trigger>
           <Dropdown.Popover placement="bottom end">
             <Dropdown.Menu

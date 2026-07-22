@@ -12,7 +12,7 @@ node_modules
 
 # testing
 /coverage
-
+.zcode/
 # next.js
 /.next/
 /out/

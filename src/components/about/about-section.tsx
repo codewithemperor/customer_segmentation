@@ -851,7 +851,7 @@ export function AboutSection() {
               the dashboard, the K-Means view back-transforms cluster profiles
               to real R / F / M means by averaging the original (un-standardized,
               un-logged) RFM values of each cluster&apos;s members. So the UI
-              reads &quot;Cluster 1: mean R = 19.7d, F = 9.2, M = £1,904&quot;
+              reads &quot;Cluster 1: mean R = 19.7d, F = 9.2, M = ₦1,904&quot;
               even though the underlying centroid coordinates are z-scores.
             </p>
           </section>

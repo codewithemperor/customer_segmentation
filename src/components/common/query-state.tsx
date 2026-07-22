@@ -77,7 +77,7 @@ export function ErrorRetryCard({
         </div>
         <Button
           color="warning"
-          variant="flat"
+          variant="outline"
           size="sm"
           startContent={<RefreshCw className="h-3.5 w-3.5" />}
           onPress={onRetry}

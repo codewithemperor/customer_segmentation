@@ -1,4 +1,4 @@
-@import "tailwindcss";
+@import "@heroui/styles";
 @config "../../tailwind.config.ts";
 
 @custom-variant dark (&:is(.dark *));
@@ -9,6 +9,56 @@
 
 .dark {
   color-scheme: dark;
+}
+
+/* ---------------------------------------------------------------------------
+   Primary color override — HeroUI v3 components (Button color="primary", etc.)
+   use the --accent CSS variable, which the default @heroui/styles theme sets
+   to blue. Override it to teal (#0d9488 light / #2dd4bf dark) so the app's
+   primary action color matches the configured brand and avoids blue.
+   --------------------------------------------------------------------------- */
+:root,
+.light,
+.default,
+[data-theme="light"],
+[data-theme="default"] {
+  --accent: oklch(0.560 0.093 181.7);            /* #0d9488 teal-600 */
+  --accent-foreground: oklch(1 0 0);             /* white */
+  --accent-hover: color-mix(in oklab, var(--accent) 90%, var(--accent-foreground) 10%);
+  --accent-soft: color-mix(in oklab, var(--accent) 15%, transparent);
+  --accent-soft-foreground: color-mix(in oklab, var(--accent) 70%, var(--foreground) 30%);
+  --accent-soft-hover: color-mix(in oklab, var(--accent) 20%, transparent);
+  --focus: var(--accent);
+}
+
+.dark,
+[data-theme="dark"] {
+  --accent: oklch(0.747 0.096 178);              /* #2dd4bf teal-400 */
+  --accent-foreground: oklch(0.21 0.006 286);    /* near-black */
+  --accent-hover: color-mix(in oklab, var(--accent) 90%, var(--accent-foreground) 10%);
+  --accent-soft: color-mix(in oklab, var(--accent) 15%, transparent);
+  --accent-soft-foreground: color-mix(in oklab, var(--accent) 80%, var(--foreground) 30%);
+  --accent-soft-hover: color-mix(in oklab, var(--accent) 20%, transparent);
+  --focus: var(--accent);
+}
+
+/* ---------------------------------------------------------------------------
+   Make outline/ghost button variants accent-colored (teal) instead of the
+   HeroUI v3 default neutral grey. Primary action buttons are solid teal
+   (button--primary → --accent); secondary actions use outline (teal border +
+   teal text, transparent bg) so they're brand-consistent but visually
+   subordinate to primary actions.
+   --------------------------------------------------------------------------- */
+.button--outline {
+  --button-bg: transparent;
+  --button-bg-hover: var(--accent-soft);
+  --button-bg-pressed: var(--accent-soft);
+  --button-fg: var(--accent);
+  border-color: var(--accent);
+}
+
+.button--ghost {
+  --button-fg: var(--accent);
 }
 
 html,
